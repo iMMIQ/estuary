@@ -394,6 +394,8 @@ struct BodyGuard {
     upstream_started: Instant,
     observation: crate::inference_stats::StreamObservation,
     first_token_observed: bool,
+    last_progress_events: u64,
+    last_progress_at: Option<Instant>,
     terminal: bool,
     log_attempt: Option<crate::session_log::AttemptGuard>,
 }
@@ -415,6 +417,8 @@ impl BodyGuard {
             upstream_started,
             observation: crate::inference_stats::StreamObservation::default(),
             first_token_observed: false,
+            last_progress_events: 0,
+            last_progress_at: None,
             terminal: false,
             log_attempt,
         }
@@ -484,6 +488,25 @@ impl BodyGuard {
                 log.first_output();
             }
             self.first_token_observed = true;
+            self.last_progress_events = self.observation.generation_events;
+            self.last_progress_at = Some(Instant::now());
+        } else if self.first_token_observed
+            && self.observation.generation_events > self.last_progress_events
+            && let Some(last_at) = self.last_progress_at
+        {
+            let delta_events = self
+                .observation
+                .generation_events
+                .saturating_sub(self.last_progress_events);
+            let delta_elapsed = last_at.elapsed();
+            if delta_events >= 16 || delta_elapsed >= Duration::from_millis(400) {
+                if let Some(lease) = &self.lease {
+                    let delta_tokens = usize::try_from(delta_events).unwrap_or(usize::MAX);
+                    lease.record_decode_progress(delta_tokens, delta_elapsed);
+                }
+                self.last_progress_events = self.observation.generation_events;
+                self.last_progress_at = Some(Instant::now());
+            }
         }
     }
 

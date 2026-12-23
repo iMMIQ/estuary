@@ -278,6 +278,19 @@ pub struct RoutingConfig {
     pub decode_token_scale: usize,
     #[arg(long, env = "ESTUARY_TARGET_LATENCY_MS", default_value_t = 1_000.0)]
     pub target_latency_ms: f64,
+    #[arg(long, env = "ESTUARY_TARGET_TPOT_MS", default_value_t = 50.0)]
+    pub target_tpot_ms: f64,
+    #[arg(long, env = "ESTUARY_KV_PRESSURE_WEIGHT", default_value_t = 4.0)]
+    pub kv_pressure_weight: f64,
+    #[arg(long, env = "ESTUARY_EVICTION_WEIGHT", default_value_t = 0.6)]
+    pub eviction_weight: f64,
+    #[arg(
+        long,
+        env = "ESTUARY_ADAPTIVE_PHYSICS",
+        action = ArgAction::Set,
+        default_value_t = true
+    )]
+    pub adaptive_physics: bool,
     #[arg(long, env = "ESTUARY_REQUEST_STATS_STALE_MS", default_value_t = 60_000)]
     pub request_stats_stale_ms: u64,
     #[command(flatten)]
@@ -297,6 +310,10 @@ impl Default for RoutingConfig {
             prefill_token_scale: 4_096,
             decode_token_scale: 1_024,
             target_latency_ms: 1_000.0,
+            target_tpot_ms: 50.0,
+            kv_pressure_weight: 4.0,
+            eviction_weight: 0.6,
+            adaptive_physics: true,
             request_stats_stale_ms: 60_000,
             prefix: PrefixConfig::default(),
         }

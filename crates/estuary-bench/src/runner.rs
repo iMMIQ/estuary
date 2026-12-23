@@ -128,6 +128,7 @@ struct InFlightRequest {
     lease: NodeLease,
     admitted_us: u64,
     first_token_us: Option<u64>,
+    last_progress_us: u64,
     cached_tokens: usize,
 }
 
@@ -340,9 +341,7 @@ async fn run_simulation_async(
                 let mut prefix_input = item.prefix_input(&prefix_config);
                 if policy.uses_exact_kv()
                     && !item.multimodal
-                    && router
-                        .scheduler()
-                        .approximate_prefix_worth_tokenizing(&prefix_input)
+                    && router.scheduler().should_remote_tokenize(&prefix_input)
                     && estuary_nodes.iter().any(|node| {
                         let snap = router
                             .scheduler()
@@ -425,11 +424,21 @@ async fn run_simulation_async(
                 for ft in step.first_tokens {
                     if let Some(active) = in_flight.get_mut(&ft.req_id) {
                         active.first_token_us = Some(sim_time_us);
+                        active.last_progress_us = sim_time_us;
                         active.cached_tokens = ft.cached_tokens;
                         let upstream_ttft =
                             Duration::from_micros(sim_time_us.saturating_sub(active.admitted_us));
                         active.lease.record_first_token(upstream_ttft);
                         router.record_prefix(&active.node_id, &active.prefix_input);
+                    }
+                }
+                for (req_id, delta_tokens) in step.decode_progress {
+                    if let Some(active) = in_flight.get_mut(&req_id) {
+                        let elapsed = Duration::from_micros(
+                            sim_time_us.saturating_sub(active.last_progress_us),
+                        );
+                        active.last_progress_us = sim_time_us;
+                        active.lease.record_decode_progress(delta_tokens, elapsed);
                     }
                 }
                 for done in step.completions {
@@ -495,10 +504,13 @@ async fn run_simulation_async(
                     waiting_was_blocked[idx] |= node
                         .fresh_vllm_waiting()
                         .is_some_and(|w| w >= node.provider().waiting_threshold);
-                    node.record_vllm_telemetry(
+                    node.record_vllm_telemetry_extended(
                         sim_node.running_count(),
                         sim_node.waiting_count(),
                         Some(sim_node.kv_cache_usage()),
+                        Some(sim_node.total_prompt_tokens as f64),
+                        Some(sim_node.total_cached_tokens as f64),
+                        Some(sim_node.total_preemptions as f64),
                     );
                     let is_blocked = node
                         .fresh_vllm_waiting()
@@ -914,6 +926,7 @@ async fn drain_acquires(
                         lease,
                         admitted_us: sim_time_us,
                         first_token_us: None,
+                        last_progress_us: sim_time_us,
                         cached_tokens: 0,
                     },
                 );

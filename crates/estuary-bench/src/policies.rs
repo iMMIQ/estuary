@@ -32,30 +32,34 @@ pub enum PolicyKind {
     PowerOfTwo,
     /// Greedy prefix affinity (longest approximate prefix match regardless of load).
     PrefixSticky,
-    /// Real Estuary `Scheduler` using approximate radix-tree prefix affinity.
+    /// Legacy Estuary v1 `Scheduler` with exact KV directory (`adaptive_physics = false`).
+    EstuaryV1,
+    /// Real Estuary v2 (PSKS) `Scheduler` using approximate radix-tree prefix affinity.
     EstuaryApprox,
-    /// Real Estuary `Scheduler` with authoritative exact KV directory + `/render` gate.
+    /// Real Estuary v2 (PSKS) `Scheduler` with authoritative exact KV directory + adaptive `/render` gate.
     EstuaryFull,
-    /// Ablation: real Estuary `Scheduler` with prefix affinity disabled.
+    /// Ablation: real Estuary v2 `Scheduler` with prefix affinity disabled.
     EstuaryNoPrefix,
-    /// Ablation: real Estuary `Scheduler` with prefill & decode token scoring disabled.
+    /// Ablation: real Estuary v2 `Scheduler` with prefill & decode token scoring disabled.
     EstuaryNoTokens,
-    /// Ablation: real Estuary `Scheduler` with cache-affinity imbalance decay disabled.
+    /// Ablation: real Estuary v2 `Scheduler` with cache-affinity imbalance decay disabled.
     EstuaryNoDecay,
 }
 
 impl PolicyKind {
-    pub const DEFAULT_SUITE: [Self; 6] = [
+    pub const DEFAULT_SUITE: [Self; 7] = [
         Self::RoundRobin,
         Self::LeastActive,
         Self::PowerOfTwo,
         Self::PrefixSticky,
+        Self::EstuaryV1,
         Self::EstuaryApprox,
         Self::EstuaryFull,
     ];
 
-    pub const ABLATION_SUITE: [Self; 5] = [
+    pub const ABLATION_SUITE: [Self; 6] = [
         Self::EstuaryFull,
+        Self::EstuaryV1,
         Self::EstuaryApprox,
         Self::EstuaryNoPrefix,
         Self::EstuaryNoTokens,
@@ -68,6 +72,7 @@ impl PolicyKind {
             Self::LeastActive => "least-active",
             Self::PowerOfTwo => "power-of-two",
             Self::PrefixSticky => "prefix-sticky",
+            Self::EstuaryV1 => "estuary-v1",
             Self::EstuaryApprox => "estuary-approx",
             Self::EstuaryFull => "estuary-full",
             Self::EstuaryNoPrefix => "estuary-no-prefix",
@@ -79,7 +84,8 @@ impl PolicyKind {
     pub fn uses_estuary_scheduler(self) -> bool {
         matches!(
             self,
-            Self::EstuaryApprox
+            Self::EstuaryV1
+                | Self::EstuaryApprox
                 | Self::EstuaryFull
                 | Self::EstuaryNoPrefix
                 | Self::EstuaryNoTokens
@@ -88,11 +94,18 @@ impl PolicyKind {
     }
 
     pub fn uses_exact_kv(self) -> bool {
-        matches!(self, Self::EstuaryFull | Self::EstuaryNoDecay)
+        matches!(
+            self,
+            Self::EstuaryV1 | Self::EstuaryFull | Self::EstuaryNoDecay
+        )
     }
 
     pub fn routing_config(self) -> RoutingConfig {
         match self {
+            Self::EstuaryV1 => RoutingConfig {
+                adaptive_physics: false,
+                ..RoutingConfig::default()
+            },
             Self::EstuaryNoPrefix => RoutingConfig {
                 prefix: PrefixConfig {
                     enabled: false,

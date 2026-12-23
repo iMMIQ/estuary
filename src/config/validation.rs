@@ -137,6 +137,8 @@ impl Settings {
             ("error_weight", routing.error_weight),
             ("prefill_weight", routing.prefill_weight),
             ("decode_weight", routing.decode_weight),
+            ("kv_pressure_weight", routing.kv_pressure_weight),
+            ("eviction_weight", routing.eviction_weight),
         ] {
             ensure!(
                 value.is_finite() && value >= 0.0,
@@ -146,6 +148,8 @@ impl Settings {
         ensure!(
             routing.target_latency_ms.is_finite()
                 && routing.target_latency_ms > 0.0
+                && routing.target_tpot_ms.is_finite()
+                && routing.target_tpot_ms > 0.0
                 && routing.request_stats_stale_ms > 0
                 && routing.prefill_token_scale > 0
                 && routing.decode_token_scale > 0,

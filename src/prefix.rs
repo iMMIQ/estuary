@@ -48,6 +48,82 @@ impl PrefixInput {
             .saturating_mul(self.generations)
     }
 
+    pub(crate) fn output_limit(&self) -> Option<usize> {
+        self.output_limit
+    }
+
+    /// Stable 64-bit fingerprint of the prompt prefix used for hot-key replica
+    /// planning (shared leading prefix) and in-flight prefill stampede tracking
+    /// (full indexed prompt hash so distinct multi-turn sessions sharing only a
+    /// base system prompt never collide).
+    pub(crate) fn prefix_fingerprint(&self) -> Option<(u64, u64)> {
+        if let Some(tokens) = self.token_ids.as_deref()
+            && tokens.len() >= 16
+        {
+            let mut hot_hasher = blake3::Hasher::new();
+            hot_hasher.update(b"hot-tok:");
+            hot_hasher.update(self.tree_key.as_bytes());
+            let hot_len = tokens.len().min(64) & !15;
+            for &token in &tokens[..hot_len.max(16)] {
+                hot_hasher.update(&token.to_le_bytes());
+            }
+            let hot_fp = u64::from_le_bytes(
+                hot_hasher.finalize().as_bytes()[0..8]
+                    .try_into()
+                    .expect("blake3 digest has 32 bytes"),
+            );
+
+            let mut full_hasher = blake3::Hasher::new();
+            full_hasher.update(b"full-tok:");
+            full_hasher.update(self.tree_key.as_bytes());
+            let full_len = tokens.len().min(1_024) & !15;
+            for &token in &tokens[..full_len.max(16)] {
+                full_hasher.update(&token.to_le_bytes());
+            }
+            let full_fp = u64::from_le_bytes(
+                full_hasher.finalize().as_bytes()[0..8]
+                    .try_into()
+                    .expect("blake3 digest has 32 bytes"),
+            );
+            return Some((hot_fp, full_fp));
+        }
+        if self.text.len() >= 128 {
+            let mut hot_end = self.text.len().min(512);
+            while hot_end > 0 && !self.text.is_char_boundary(hot_end) {
+                hot_end -= 1;
+            }
+            let mut full_end = self.text.len().min(8_192);
+            while full_end > 0 && !self.text.is_char_boundary(full_end) {
+                full_end -= 1;
+            }
+            if hot_end >= 64 {
+                let mut hot_hasher = blake3::Hasher::new();
+                hot_hasher.update(b"hot-txt:");
+                hot_hasher.update(self.tree_key.as_bytes());
+                hot_hasher.update(b"\0");
+                hot_hasher.update(&self.text.as_bytes()[..hot_end]);
+                let hot_fp = u64::from_le_bytes(
+                    hot_hasher.finalize().as_bytes()[0..8]
+                        .try_into()
+                        .expect("blake3 digest has 32 bytes"),
+                );
+
+                let mut full_hasher = blake3::Hasher::new();
+                full_hasher.update(b"full-txt:");
+                full_hasher.update(self.tree_key.as_bytes());
+                full_hasher.update(b"\0");
+                full_hasher.update(&self.text.as_bytes()[..full_end]);
+                let full_fp = u64::from_le_bytes(
+                    full_hasher.finalize().as_bytes()[0..8]
+                        .try_into()
+                        .expect("blake3 digest has 32 bytes"),
+                );
+                return Some((hot_fp, full_fp));
+            }
+        }
+        None
+    }
+
     fn with_workload(mut self, endpoint: &str, body: Option<&Value>) -> Self {
         let Some(body) = body else {
             return self;

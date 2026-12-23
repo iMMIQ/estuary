@@ -76,6 +76,7 @@ pub struct EngineRequest {
 #[derive(Debug, Default)]
 pub struct StepOutputs {
     pub first_tokens: Vec<FirstTokenEvent>,
+    pub decode_progress: Vec<(u64, usize)>,
     pub completions: Vec<CompletionEvent>,
     pub kv_mutations: Vec<CacheMutation>,
     pub preemptions: usize,
@@ -467,10 +468,13 @@ impl SimVllmNode {
                 .running
                 .iter()
                 .position(|req| req.request.req_id == req_id)
-                && self.running[cur_pos].generated_tokens
-                    >= self.running[cur_pos].request.target_output_tokens
             {
-                completed_ids.push(req_id);
+                let generated = self.running[cur_pos].generated_tokens;
+                if generated >= self.running[cur_pos].request.target_output_tokens {
+                    completed_ids.push(req_id);
+                } else if generated > 1 && (generated - 1).is_multiple_of(16) {
+                    outputs.decode_progress.push((req_id, 16));
+                }
             }
         }
         for req_id in completed_ids {

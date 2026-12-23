@@ -274,9 +274,7 @@ async fn proxy_inner(
         )
     };
     if !count_tokens {
-        let allow_remote = state
-            .scheduler
-            .approximate_prefix_worth_tokenizing(&prefix_input);
+        let allow_remote = state.scheduler.should_remote_tokenize(&prefix_input);
         let tokenization = state
             .vllm
             .tokenize_for_routing(

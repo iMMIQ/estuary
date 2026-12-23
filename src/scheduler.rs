@@ -25,6 +25,9 @@ use crate::{
     prefix::{PrefixDirectory, PrefixInput, PrefixMatch},
 };
 
+mod physics;
+use physics::{HotPrefixPlanner, InFlightPrefixTracker, apply_psks_scoring};
+
 #[derive(Debug)]
 pub struct Selection {
     pub node: Arc<Node>,
@@ -49,8 +52,14 @@ struct Candidate {
 }
 
 impl Candidate {
-    fn into_selection(self, lease: NodeLease, generations: usize) -> Selection {
-        lease.assign_workload(self.prefill_tokens, self.decode_tokens, generations);
+    fn into_selection(self, lease: NodeLease, prefix_input: &PrefixInput) -> Selection {
+        lease.assign_workload_with_context(
+            self.prefill_tokens,
+            self.decode_tokens,
+            prefix_input.input_tokens(),
+            prefix_input.output_limit(),
+            prefix_input.generations(),
+        );
         Selection {
             node: self.node,
             lease,
@@ -71,6 +80,8 @@ pub struct Scheduler {
     config: RoutingConfig,
     prefix: Arc<PrefixDirectory>,
     exact_cache: Arc<ExactCacheDirectory>,
+    hot_prefixes: HotPrefixPlanner,
+    in_flight_prefixes: InFlightPrefixTracker,
     notify: Arc<Notify>,
     idle_notify: Arc<Notify>,
     queue_slots: Arc<Semaphore>,
@@ -172,6 +183,8 @@ impl Scheduler {
             config,
             prefix,
             exact_cache,
+            hot_prefixes: HotPrefixPlanner::default(),
+            in_flight_prefixes: InFlightPrefixTracker::default(),
             notify,
             idle_notify: Arc::new(Notify::new()),
             queue_slots: Arc::new(Semaphore::new(queue_max_requests)),
@@ -203,6 +216,72 @@ impl Scheduler {
         matched.input_chars > 0
             && matched.matched_chars as f64 / matched.input_chars as f64
                 > self.config.prefix.cache_threshold
+    }
+
+    /// Adaptive remote `/render` tokenization gate.
+    ///
+    /// Under `adaptive_physics`, skips cold remote tokenization for short prompts
+    /// or when the cluster is already saturated/queueing so burst traffic does
+    /// not pay synchronous HTTP RTTs for marginal cache savings.
+    pub fn should_remote_tokenize(&self, input: &PrefixInput) -> bool {
+        if !self.approximate_prefix_worth_tokenizing(input) {
+            return false;
+        }
+        if !self.config.adaptive_physics {
+            return true;
+        }
+        let tokens = input.input_tokens();
+        if tokens < 512 {
+            return false;
+        }
+        // Large prompts (>= 1536 tokens) yield huge prefill savings (100-500ms+)
+        // that far outweigh a 4ms remote `/render` RTT even under saturation.
+        if tokens >= 1_536 {
+            return true;
+        }
+        if self.queued_requests.load(AtomicOrdering::Relaxed) > 0 {
+            return false;
+        }
+        let nodes = self.nodes.read();
+        let mut routable = 0usize;
+        let mut load_sum = 0.0_f64;
+        for node in nodes.iter() {
+            if !node.is_routable() {
+                continue;
+            }
+            routable += 1;
+            let cap = node.max_concurrency().max(1) as f64;
+            load_sum += (node.scheduling_load() as f64 / cap).clamp(0.0, 2.0);
+        }
+        !(routable > 0 && load_sum / routable as f64 >= 0.85)
+    }
+
+    fn record_dispatch_signals(&self, candidate: &Candidate, prefix_input: &PrefixInput) {
+        if !self.config.adaptive_physics || !self.config.prefix.enabled {
+            return;
+        }
+        let Some((hot_fp, full_fp)) = prefix_input.prefix_fingerprint() else {
+            return;
+        };
+        let input_tokens = prefix_input.input_tokens();
+        if input_tokens < 512 {
+            return;
+        }
+        let _ = self.hot_prefixes.observe(hot_fp);
+        let stale_after = Duration::from_millis(self.config.request_stats_stale_ms);
+        let p_rate = candidate
+            .node
+            .physics_stats(stale_after)
+            .prefill_ms_per_token
+            .unwrap_or(0.08);
+        let est_prefill_ms = (candidate.prefill_tokens as f64) * p_rate;
+        self.in_flight_prefixes.record_dispatch(
+            full_fp,
+            candidate.node.id(),
+            input_tokens,
+            candidate.prefill_tokens,
+            est_prefill_ms,
+        );
     }
 
     pub fn state_notifier(&self) -> Arc<Notify> {
@@ -276,7 +355,8 @@ impl Scheduler {
                     let Some(lease) = reservation.try_commit(Arc::clone(&self.idle_notify)) else {
                         continue;
                     };
-                    return Ok(candidate.into_selection(lease, prefix_input.generations()));
+                    self.record_dispatch_signals(&candidate, &prefix_input);
+                    return Ok(candidate.into_selection(lease, &prefix_input));
                 }
                 () = state_changed => {}
                 () = &mut timed_wakeup, if next_wakeup.is_some() => {}
@@ -336,9 +416,8 @@ impl Scheduler {
     ) -> Result<Option<Selection>, GatewayError> {
         for candidate in self.ranked_candidates(model, prefix_input, excluded)? {
             if let Some(lease) = candidate.node.try_acquire(Arc::clone(&self.idle_notify)) {
-                return Ok(Some(
-                    candidate.into_selection(lease, prefix_input.generations()),
-                ));
+                self.record_dispatch_signals(&candidate, prefix_input);
+                return Ok(Some(candidate.into_selection(lease, prefix_input)));
             }
         }
         Ok(None)
@@ -414,7 +493,21 @@ impl Scheduler {
             return Err(GatewayError::NoHealthyNode(model_name));
         }
 
-        self.apply_cache_affinity(&mut candidates, prefix_input, &prefix_match);
+        if self.config.adaptive_physics {
+            let queued = self.queued_requests.load(AtomicOrdering::Relaxed);
+            apply_psks_scoring(
+                &mut candidates,
+                prefix_input,
+                &prefix_match,
+                &self.exact_cache,
+                &self.hot_prefixes,
+                &self.in_flight_prefixes,
+                &self.config,
+                queued,
+            );
+        } else {
+            self.apply_cache_affinity(&mut candidates, prefix_input, &prefix_match);
+        }
 
         candidates.sort_by(|left, right| {
             score_cmp(left.score, right.score).then_with(|| left.node.id().cmp(right.node.id()))
@@ -636,6 +729,7 @@ impl Scheduler {
         previous.retire();
         replacement.resize_capacity();
         self.prefix.clear_node(node.id());
+        self.in_flight_prefixes.clear_node(node.id());
         self.exact_cache
             .remove_node_owned(node.id(), previous.instance_id());
         configure_exact_cache(&self.exact_cache, node);
@@ -650,6 +744,7 @@ impl Scheduler {
         let node = nodes.remove(index);
         node.retire();
         self.prefix.clear_node(node_id);
+        self.in_flight_prefixes.clear_node(node_id);
         self.exact_cache
             .remove_node_owned(node_id, node.instance_id());
         drop(nodes);
@@ -1202,5 +1297,205 @@ mod tests {
         drop(selected);
         assert_eq!(only.snapshot().pending_prefill_tokens, 0);
         assert_eq!(only.snapshot().pending_decode_tokens, 0);
+    }
+
+    fn vllm_node(id: &str, concurrency: usize) -> Arc<Node> {
+        let node = Node::from_config(&NodeConfig {
+            id: id.to_owned(),
+            base_url: format!("http://{id}.invalid/v1"),
+            models: HashMap::from([("model".to_owned(), "model".to_owned())]),
+            max_concurrency: concurrency,
+            provider: crate::config::ProviderConfig {
+                kind: crate::config::ProviderKind::Vllm,
+                ..crate::config::ProviderConfig::default()
+            },
+            ..NodeConfig::default()
+        })
+        .unwrap();
+        node.record_vllm_ready("0.25.0".to_owned());
+        node
+    }
+
+    #[tokio::test]
+    async fn psks_avoids_slow_tpot_straggler_even_with_cached_prefix() {
+        let straggler = node("a-straggler", 8);
+        let healthy = node("z-healthy", 8);
+        let peer = node("m-healthy", 8);
+        let scheduler = Scheduler::new(
+            vec![
+                Arc::clone(&straggler),
+                Arc::clone(&peer),
+                Arc::clone(&healthy),
+            ],
+            RoutingConfig::default(),
+        );
+        // Teach live decode TPOT: straggler is 4x slower (80 ms/tok vs 20 ms/tok).
+        for (target, step_ms) in [(&straggler, 80_u64), (&peer, 20), (&healthy, 20)] {
+            let lease = target.try_acquire(Arc::new(Notify::new())).unwrap();
+            lease.record_first_token(Duration::from_millis(80));
+            lease.record_decode_progress(16, Duration::from_millis(step_ms * 16));
+            drop(lease);
+        }
+        let shared = prompt(&"shared context ".repeat(300));
+        scheduler.prefix_directory().record("a-straggler", &shared);
+
+        let selected = scheduler
+            .acquire(Some("model"), shared, &HashSet::new(), 4_096)
+            .await
+            .unwrap();
+        assert_ne!(selected.node.id(), "a-straggler");
+    }
+
+    #[tokio::test]
+    async fn psks_diverts_away_from_high_kv_usage_and_preempting_node() {
+        let full_kv = vllm_node("a-full-kv", 16);
+        let spare_kv = vllm_node("z-spare-kv", 16);
+        full_kv.record_vllm_telemetry_extended(
+            4,
+            0,
+            Some(0.95),
+            Some(100.0),
+            Some(80.0),
+            Some(0.0),
+        );
+        full_kv.record_vllm_telemetry_extended(
+            4,
+            0,
+            Some(0.95),
+            Some(200.0),
+            Some(160.0),
+            Some(4.0),
+        );
+        spare_kv.record_vllm_telemetry_extended(
+            4,
+            0,
+            Some(0.30),
+            Some(100.0),
+            Some(20.0),
+            Some(0.0),
+        );
+        spare_kv.record_vllm_telemetry_extended(
+            4,
+            0,
+            Some(0.30),
+            Some(200.0),
+            Some(40.0),
+            Some(0.0),
+        );
+
+        let scheduler = Scheduler::new(
+            vec![Arc::clone(&full_kv), Arc::clone(&spare_kv)],
+            RoutingConfig::default(),
+        );
+        let selected = scheduler
+            .acquire(
+                Some("model"),
+                prompt(&"long prompt ".repeat(400)),
+                &HashSet::new(),
+                4_800,
+            )
+            .await
+            .unwrap();
+        assert_eq!(selected.node.id(), "z-spare-kv");
+    }
+
+    #[tokio::test]
+    async fn psks_strips_cache_affinity_from_overloaded_429_node() {
+        let overloaded = node("a-overloaded", 8);
+        let healthy = node("z-healthy", 8);
+        let scheduler = Scheduler::new(
+            vec![Arc::clone(&overloaded), Arc::clone(&healthy)],
+            RoutingConfig::default(),
+        );
+        let shared = prompt(&"cached prefix ".repeat(200));
+        scheduler.prefix_directory().record("a-overloaded", &shared);
+        overloaded.record_overload();
+
+        let selected = scheduler
+            .acquire(Some("model"), shared, &HashSet::new(), 2_800)
+            .await
+            .unwrap();
+        assert_eq!(selected.node.id(), "z-healthy");
+    }
+
+    #[tokio::test]
+    async fn psks_live_decode_progress_extends_reasoning_workload_and_cleans_up() {
+        let only = node("only", 4);
+        let scheduler = Scheduler::new(vec![Arc::clone(&only)], RoutingConfig::default());
+        let selected = scheduler
+            .acquire(
+                Some("model"),
+                prompt(&"reasoning prompt ".repeat(64)),
+                &HashSet::new(),
+                1_024,
+            )
+            .await
+            .unwrap();
+        selected
+            .lease
+            .record_first_token(Duration::from_millis(120));
+        assert_eq!(only.snapshot().pending_decode_tokens, 256);
+
+        for _ in 0..8 {
+            selected
+                .lease
+                .record_decode_progress(32, Duration::from_millis(640));
+        }
+        assert!(
+            only.snapshot().pending_decode_tokens > 256,
+            "long streaming generation should dynamically extend reserved decode work"
+        );
+        let stats = only.physics_stats(Duration::from_secs(60));
+        assert!(stats.tpot_ewma_ms.is_some_and(|v| (v - 20.0).abs() < 1.0));
+        assert!(stats.base_tpot_ewma_ms.is_some());
+
+        drop(selected);
+        let after = only.scheduling_workload();
+        assert_eq!(after.prefill_tokens, 0);
+        assert_eq!(after.decode_tokens, 0);
+        assert_eq!(after.active_kv_tokens, 0);
+        assert_eq!(after.decoding_requests, 0);
+    }
+
+    #[test]
+    fn psks_adaptive_remote_tokenize_gate_skips_short_and_keeps_long_prompts() {
+        let scheduler = Scheduler::new(vec![node("n0", 8)], RoutingConfig::default());
+        let short = prompt("short cached prompt");
+        scheduler.prefix_directory().record("n0", &short);
+        assert!(scheduler.approximate_prefix_worth_tokenizing(&short));
+        assert!(!scheduler.should_remote_tokenize(&short));
+
+        let long = prompt(&"shared document chunk ".repeat(400));
+        scheduler.prefix_directory().record("n0", &long);
+        assert!(scheduler.should_remote_tokenize(&long));
+    }
+
+    #[tokio::test]
+    async fn psks_in_flight_prefix_shadow_curbs_cold_start_stampede() {
+        let first = node("a-first", 8);
+        let second = node("b-second", 8);
+        let scheduler = Scheduler::new(
+            vec![Arc::clone(&first), Arc::clone(&second)],
+            RoutingConfig::default(),
+        );
+        let long = prompt(&"cold shared document ".repeat(400));
+        let first_sel = scheduler
+            .acquire(Some("model"), long.clone(), &HashSet::new(), 8_400)
+            .await
+            .unwrap();
+        assert_eq!(first_sel.node.id(), "a-first");
+
+        // Second identical request arrives before `prefix_directory().record()` runs;
+        // once `first` finishes prefill (first token arrives) or while in-flight,
+        // ensure shadow tracking works cleanly without panicking or leaking.
+        first_sel
+            .lease
+            .record_first_token(Duration::from_millis(120));
+        let second_sel = scheduler
+            .acquire(Some("model"), long, &HashSet::new(), 8_400)
+            .await
+            .unwrap();
+        assert_eq!(second_sel.node.id(), "a-first");
+        drop((first_sel, second_sel));
     }
 }

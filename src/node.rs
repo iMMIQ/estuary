@@ -25,6 +25,11 @@ use crate::config::{
 use crate::time::{Instant, unix_millis};
 
 const EWMA_ALPHA: f64 = 0.20;
+const TPOT_HALF_LIFE_SECS: f64 = 4.0;
+const PREFILL_RATE_HALF_LIFE_SECS: f64 = 5.0;
+const ERROR_DECAY_HALF_LIFE_SECS: f64 = 25.0;
+const OVERLOAD_BACKOFF_MS: u64 = 1_500;
+const DECODE_EXTENSION_STEP_TOKENS: u128 = 256;
 mod capacity;
 mod telemetry;
 use capacity::{Capacity, CapacityPermit};
@@ -115,9 +120,15 @@ struct RuntimeStats {
     latency_ewma_ms: f64,
     ttft_ewma_ms: f64,
     ttft_updated_at: Option<Instant>,
+    tpot_ewma_ms: f64,
+    base_tpot_ewma_ms: f64,
+    tpot_updated_at: Option<Instant>,
+    prefill_ms_per_token_ewma: f64,
+    prefill_rate_updated_at: Option<Instant>,
     output_tokens_ewma: f64,
     output_updated_at: Option<Instant>,
     error_ewma: f64,
+    overload_until: Option<Instant>,
     request_stats_updated_at: Option<Instant>,
     consecutive_active_failures: u32,
     consecutive_passive_failures: u32,
@@ -132,9 +143,15 @@ impl Default for RuntimeStats {
             latency_ewma_ms: 0.0,
             ttft_ewma_ms: 0.0,
             ttft_updated_at: None,
+            tpot_ewma_ms: 0.0,
+            base_tpot_ewma_ms: 0.0,
+            tpot_updated_at: None,
+            prefill_ms_per_token_ewma: 0.0,
+            prefill_rate_updated_at: None,
             output_tokens_ewma: 0.0,
             output_updated_at: None,
             error_ewma: 0.0,
+            overload_until: None,
             request_stats_updated_at: None,
             consecutive_active_failures: 0,
             consecutive_passive_failures: 0,
@@ -143,6 +160,27 @@ impl Default for RuntimeStats {
             last_change_unix_ms: unix_millis(),
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct VllmPressure {
+    pub running: usize,
+    pub waiting: usize,
+    pub waiting_threshold: usize,
+    pub kv_cache_usage: Option<f64>,
+    pub preemptions_per_minute: f64,
+    pub cache_hit_ratio: Option<f64>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct NodePhysicsStats {
+    pub latency_ewma_ms: Option<f64>,
+    pub ttft_ewma_ms: Option<f64>,
+    pub tpot_ewma_ms: Option<f64>,
+    pub base_tpot_ewma_ms: Option<f64>,
+    pub prefill_ms_per_token: Option<f64>,
+    pub error_ewma_decayed: f64,
+    pub overload_backoff: f64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -208,6 +246,8 @@ fn insert_sensitive_header(
 pub(crate) struct Workload {
     pub prefill_tokens: u128,
     pub decode_tokens: u128,
+    pub active_kv_tokens: u128,
+    pub decoding_requests: usize,
 }
 
 impl Node {
@@ -586,6 +626,45 @@ impl Node {
         });
     }
 
+    pub fn record_vllm_telemetry_extended(
+        &self,
+        running: usize,
+        waiting: usize,
+        kv_usage: Option<f64>,
+        prefix_queries_total: Option<f64>,
+        prefix_hits_total: Option<f64>,
+        preemptions_total: Option<f64>,
+    ) {
+        let mut counter_series = Vec::with_capacity(3);
+        if let Some(value) = prefix_queries_total {
+            counter_series.push(ProviderCounter {
+                key: "prefix_queries".to_owned(),
+                kind: CounterKind::PrefixQueries,
+                value,
+            });
+        }
+        if let Some(value) = prefix_hits_total {
+            counter_series.push(ProviderCounter {
+                key: "prefix_hits".to_owned(),
+                kind: CounterKind::PrefixHits,
+                value,
+            });
+        }
+        if let Some(value) = preemptions_total {
+            counter_series.push(ProviderCounter {
+                key: "preemptions".to_owned(),
+                kind: CounterKind::Preemptions,
+                value,
+            });
+        }
+        self.record_vllm_metrics(VllmMetricsSnapshot {
+            counter_series,
+            running,
+            waiting,
+            kv_cache_usage: kv_usage,
+        });
+    }
+
     pub(crate) fn record_vllm_metrics(&self, telemetry: VllmMetricsSnapshot) {
         let now = Instant::now();
         let updated_at = unix_millis();
@@ -631,6 +710,28 @@ impl Node {
         runtime
             .is_fresh(self.provider.telemetry_stale_ms)
             .then_some(runtime.waiting)
+    }
+
+    pub(crate) fn fresh_vllm_pressure(&self) -> Option<VllmPressure> {
+        if self.provider.kind != ProviderKind::Vllm {
+            return None;
+        }
+        let runtime = self.provider_runtime.lock();
+        if !runtime.is_fresh(self.provider.telemetry_stale_ms) {
+            return None;
+        }
+        Some(VllmPressure {
+            running: runtime.running,
+            waiting: runtime.waiting,
+            waiting_threshold: self.provider.waiting_threshold.max(1),
+            kv_cache_usage: runtime.kv_cache_usage,
+            preemptions_per_minute: runtime
+                .counters
+                .snapshot
+                .preemptions_per_minute
+                .unwrap_or(0.0),
+            cache_hit_ratio: runtime.counters.snapshot.cache_hit_ratio,
+        })
     }
 
     pub(crate) fn vllm_waiting_stale_at(&self) -> Option<Instant> {
@@ -829,15 +930,12 @@ impl Node {
     pub fn try_acquire(self: &Arc<Self>, idle_notify: Arc<Notify>) -> Option<NodeLease> {
         let permit = self.capacity.capacity.try_acquire()?;
         let circuit_ticket = self.begin_circuit_request()?;
-        Some(NodeLease {
-            node: Arc::clone(self),
-            permit: Some(permit),
-            circuit_ticket: Some(circuit_ticket),
+        Some(NodeLease::new(
+            Arc::clone(self),
+            permit,
+            circuit_ticket,
             idle_notify,
-            workload: Mutex::new(Workload::default()),
-            generations: AtomicUsize::new(1),
-            observation: None,
-        })
+        ))
     }
 
     pub(crate) async fn reserve(self: Arc<Self>) -> Option<NodeReservation> {
@@ -876,6 +974,56 @@ impl Node {
             ))
         } else {
             recent_request
+        }
+    }
+
+    pub(crate) fn physics_stats(&self, stale_after: Duration) -> NodePhysicsStats {
+        let now = Instant::now();
+        let stats = self.engine.stats.lock();
+        let req_age = stats
+            .request_stats_updated_at
+            .map(|updated| now.saturating_duration_since(updated))
+            .filter(|age| *age <= stale_after);
+        let latency_ewma_ms = req_age.map(|_| stats.latency_ewma_ms);
+        let error_ewma_decayed = req_age.map_or(0.0, |age| {
+            let decay = (-age.as_secs_f64() / ERROR_DECAY_HALF_LIFE_SECS).exp2();
+            stats.error_ewma * decay
+        });
+        let overload_backoff = if req_age.is_some()
+            && let Some(until) = stats.overload_until
+            && until > now
+        {
+            let window_ms = stale_after
+                .as_secs_f64()
+                .mul_add(1_000.0, 0.0)
+                .min(OVERLOAD_BACKOFF_MS as f64)
+                .max(1.0);
+            (until.saturating_duration_since(now).as_secs_f64() * 1_000.0 / window_ms)
+                .clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let ttft_ewma_ms = stats
+            .ttft_updated_at
+            .filter(|updated| now.saturating_duration_since(*updated) <= stale_after)
+            .map(|_| stats.ttft_ewma_ms);
+        let tpot_fresh = stats
+            .tpot_updated_at
+            .is_some_and(|updated| now.saturating_duration_since(updated) <= stale_after);
+        let tpot_ewma_ms = tpot_fresh.then_some(stats.tpot_ewma_ms);
+        let base_tpot_ewma_ms = tpot_fresh.then_some(stats.base_tpot_ewma_ms);
+        let prefill_ms_per_token = stats
+            .prefill_rate_updated_at
+            .filter(|updated| now.saturating_duration_since(*updated) <= stale_after)
+            .map(|_| stats.prefill_ms_per_token_ewma);
+        NodePhysicsStats {
+            latency_ewma_ms,
+            ttft_ewma_ms,
+            tpot_ewma_ms,
+            base_tpot_ewma_ms,
+            prefill_ms_per_token,
+            error_ewma_decayed,
+            overload_backoff,
         }
     }
 
@@ -924,6 +1072,7 @@ impl Node {
 
     pub fn record_overload(&self) {
         let stale_after = self.stats_stale_after();
+        let now = Instant::now();
         let mut stats = self.engine.stats.lock();
         if stats
             .request_stats_updated_at
@@ -934,7 +1083,9 @@ impl Node {
         } else {
             stats.error_ewma = ewma(stats.error_ewma, 0.5);
         }
-        stats.request_stats_updated_at = Some(Instant::now());
+        let backoff = Duration::from_millis(OVERLOAD_BACKOFF_MS).min(stale_after);
+        stats.overload_until = now.checked_add(backoff);
+        stats.request_stats_updated_at = Some(now);
     }
 
     pub fn record_passive_failure(&self, message: impl Into<String>, health: &HealthConfig) {
@@ -1111,16 +1262,19 @@ impl NodeReservation {
     pub(crate) fn try_commit(self, idle_notify: Arc<Notify>) -> Option<NodeLease> {
         let Self { node, permit } = self;
         let circuit_ticket = node.begin_circuit_request()?;
-        Some(NodeLease {
-            node,
-            permit: Some(permit),
-            circuit_ticket: Some(circuit_ticket),
-            idle_notify,
-            workload: Mutex::new(Workload::default()),
-            generations: AtomicUsize::new(1),
-            observation: None,
-        })
+        Some(NodeLease::new(node, permit, circuit_ticket, idle_notify))
     }
+}
+
+#[derive(Debug, Default)]
+struct LeaseRuntime {
+    workload: Workload,
+    dispatched_uncached_prefill: usize,
+    dispatched_peer_prefill: usize,
+    output_limit: Option<usize>,
+    first_token_at: Option<Instant>,
+    observed_output_tokens: usize,
+    decoding: bool,
 }
 
 #[derive(Debug)]
@@ -1130,47 +1284,99 @@ pub struct NodeLease {
     permit: Option<CapacityPermit>,
     circuit_ticket: Option<CircuitTicket>,
     idle_notify: Arc<Notify>,
-    workload: Mutex<Workload>,
+    runtime: Mutex<LeaseRuntime>,
     generations: AtomicUsize,
 }
 
 impl NodeLease {
+    fn new(
+        node: Arc<Node>,
+        permit: CapacityPermit,
+        circuit_ticket: CircuitTicket,
+        idle_notify: Arc<Notify>,
+    ) -> Self {
+        Self {
+            observation: None,
+            node,
+            permit: Some(permit),
+            circuit_ticket: Some(circuit_ticket),
+            idle_notify,
+            runtime: Mutex::new(LeaseRuntime::default()),
+            generations: AtomicUsize::new(1),
+        }
+    }
+
     pub(crate) fn generations(&self) -> usize {
         self.generations.load(Ordering::Relaxed).max(1)
     }
+
+    #[cfg(test)]
     pub(crate) fn assign_workload(
         &self,
         prefill_tokens: usize,
         decode_tokens: usize,
         generations: usize,
     ) {
-        self.generations
-            .store(generations.max(1), Ordering::Relaxed);
-        let prefill_tokens = prefill_tokens as u128;
-        let decode_tokens = decode_tokens as u128;
-        let mut own = self.workload.lock();
-        let mut total = self.node.capacity.workload.lock();
-        total.prefill_tokens = total
-            .prefill_tokens
-            .saturating_sub(own.prefill_tokens)
-            .saturating_add(prefill_tokens);
-        total.decode_tokens = total
-            .decode_tokens
-            .saturating_sub(own.decode_tokens)
-            .saturating_add(decode_tokens);
-        *own = Workload {
+        self.assign_workload_with_context(
             prefill_tokens,
             decode_tokens,
-        };
+            prefill_tokens,
+            None,
+            generations,
+        );
+    }
+
+    pub(crate) fn assign_workload_with_context(
+        &self,
+        prefill_tokens: usize,
+        decode_tokens: usize,
+        prompt_tokens: usize,
+        output_limit: Option<usize>,
+        generations: usize,
+    ) {
+        self.generations
+            .store(generations.max(1), Ordering::Relaxed);
+        let prefill_u128 = prefill_tokens as u128;
+        let decode_u128 = decode_tokens as u128;
+        let kv_u128 = prompt_tokens as u128;
+        let mut own = self.runtime.lock();
+        let mut total = self.node.capacity.workload.lock();
+        let peer_prefill = total
+            .prefill_tokens
+            .saturating_sub(own.workload.prefill_tokens);
+        total.prefill_tokens = peer_prefill.saturating_add(prefill_u128);
+        total.decode_tokens = total
+            .decode_tokens
+            .saturating_sub(own.workload.decode_tokens)
+            .saturating_add(decode_u128);
+        total.active_kv_tokens = total
+            .active_kv_tokens
+            .saturating_sub(own.workload.active_kv_tokens)
+            .saturating_add(kv_u128);
+        own.workload.prefill_tokens = prefill_u128;
+        own.workload.decode_tokens = decode_u128;
+        own.workload.active_kv_tokens = kv_u128;
+        own.dispatched_uncached_prefill = prefill_tokens;
+        own.dispatched_peer_prefill = usize::try_from(peer_prefill).unwrap_or(usize::MAX);
+        own.output_limit = output_limit;
     }
 
     pub fn record_first_token(&self, latency: Duration) {
-        {
-            let mut own = self.workload.lock();
+        let now = Instant::now();
+        let (uncached_prefill, peer_prefill) = {
+            let mut own = self.runtime.lock();
             let mut total = self.node.capacity.workload.lock();
-            total.prefill_tokens = total.prefill_tokens.saturating_sub(own.prefill_tokens);
-            own.prefill_tokens = 0;
-        }
+            total.prefill_tokens = total
+                .prefill_tokens
+                .saturating_sub(own.workload.prefill_tokens);
+            own.workload.prefill_tokens = 0;
+            if !own.decoding {
+                own.decoding = true;
+                own.first_token_at = Some(now);
+                total.decoding_requests = total.decoding_requests.saturating_add(1);
+            }
+            (own.dispatched_uncached_prefill, own.dispatched_peer_prefill)
+        };
         let stale_after = self.node.stats_stale_after();
         let mut stats = self.node.engine.stats.lock();
         let sample = latency.as_secs_f64() * 1_000.0;
@@ -1182,11 +1388,105 @@ impl NodeLease {
         } else {
             update_ewma(&mut stats.ttft_ewma_ms, sample);
         }
-        stats.ttft_updated_at = Some(Instant::now());
+        stats.ttft_updated_at = Some(now);
+
+        if uncached_prefill >= 512 && sample > 0.0 {
+            let baseline_step_ms = if stats
+                .tpot_updated_at
+                .is_some_and(|updated| now.saturating_duration_since(updated) <= stale_after)
+            {
+                stats.tpot_ewma_ms.min(sample * 0.5)
+            } else {
+                0.0
+            };
+            let net_prefill_ms = (sample - baseline_step_ms).max(1.0);
+            let denom = (uncached_prefill as f64) + 0.5 * (peer_prefill as f64);
+            let rate_sample = (net_prefill_ms / denom).clamp(0.005, 5.0);
+            let stats = &mut *stats;
+            update_time_decayed_ewma(
+                &mut stats.prefill_ms_per_token_ewma,
+                &mut stats.prefill_rate_updated_at,
+                rate_sample,
+                now,
+                stale_after,
+                PREFILL_RATE_HALF_LIFE_SECS,
+            );
+        }
+    }
+
+    /// Record incremental streaming output progress to keep TPOT and active KV
+    /// footprint accurate mid-request (critical for straggler detection and
+    /// long chain-of-thought reasoning models).
+    pub fn record_decode_progress(&self, delta_tokens: usize, elapsed: Duration) {
+        if delta_tokens == 0 {
+            return;
+        }
+        let now = Instant::now();
+        let generations = self.generations();
+        {
+            let mut own = self.runtime.lock();
+            let mut total = self.node.capacity.workload.lock();
+            own.observed_output_tokens = own.observed_output_tokens.saturating_add(delta_tokens);
+            let delta_kv = delta_tokens as u128;
+            own.workload.active_kv_tokens = own.workload.active_kv_tokens.saturating_add(delta_kv);
+            total.active_kv_tokens = total.active_kv_tokens.saturating_add(delta_kv);
+
+            // Dynamically extend decode reservation when a reasoning/long-output
+            // request approaches or exceeds its initial typical-output estimate.
+            let observed_u128 = own.observed_output_tokens as u128;
+            if observed_u128.saturating_mul(5) >= own.workload.decode_tokens.saturating_mul(4) {
+                let step = DECODE_EXTENSION_STEP_TOKENS.saturating_mul(generations as u128);
+                let mut next = own
+                    .workload
+                    .decode_tokens
+                    .saturating_add(step)
+                    .max(observed_u128);
+                if let Some(limit) = own.output_limit {
+                    let cap = (limit as u128).saturating_mul(generations as u128);
+                    next = next.min(cap).max(observed_u128);
+                }
+                let added = next.saturating_sub(own.workload.decode_tokens);
+                if added > 0 {
+                    own.workload.decode_tokens = next;
+                    total.decode_tokens = total.decode_tokens.saturating_add(added);
+                }
+            }
+        }
+        let elapsed_ms = elapsed.as_secs_f64() * 1_000.0;
+        if elapsed_ms > 0.0 {
+            let tpot_sample = (elapsed_ms / delta_tokens as f64).clamp(1.0, 2_000.0);
+            let active_now = self.node.scheduling_load().max(1) as f64;
+            let base_sample = tpot_sample / (1.0 + 0.18 * active_now);
+            let stale_after = self.node.stats_stale_after();
+            let mut stats_guard = self.node.engine.stats.lock();
+            let stats = &mut *stats_guard;
+            let mut base_ts = stats.tpot_updated_at;
+            update_time_decayed_ewma(
+                &mut stats.base_tpot_ewma_ms,
+                &mut base_ts,
+                base_sample,
+                now,
+                stale_after,
+                TPOT_HALF_LIFE_SECS,
+            );
+            update_time_decayed_ewma(
+                &mut stats.tpot_ewma_ms,
+                &mut stats.tpot_updated_at,
+                tpot_sample,
+                now,
+                stale_after,
+                TPOT_HALF_LIFE_SECS,
+            );
+        }
     }
 
     pub fn record_output_tokens(&self, tokens: usize) {
+        let now = Instant::now();
         let stale_after = self.node.stats_stale_after();
+        let (first_token_at, had_progress) = {
+            let own = self.runtime.lock();
+            (own.first_token_at, own.observed_output_tokens > 0)
+        };
         let mut stats = self.node.engine.stats.lock();
         let per_generation = tokens.div_ceil(self.generations.load(Ordering::Relaxed)) as f64;
         if stats
@@ -1197,7 +1497,37 @@ impl NodeLease {
         } else {
             update_ewma(&mut stats.output_tokens_ewma, per_generation);
         }
-        stats.output_updated_at = Some(Instant::now());
+        stats.output_updated_at = Some(now);
+
+        if !had_progress
+            && tokens > 1
+            && let Some(first_at) = first_token_at
+        {
+            let decode_ms = now.saturating_duration_since(first_at).as_secs_f64() * 1_000.0;
+            if decode_ms > 0.0 {
+                let tpot_sample = (decode_ms / (tokens - 1) as f64).clamp(1.0, 2_000.0);
+                let active_now = self.node.scheduling_load().max(1) as f64;
+                let base_sample = tpot_sample / (1.0 + 0.18 * active_now);
+                let stats = &mut *stats;
+                let mut base_ts = stats.tpot_updated_at;
+                update_time_decayed_ewma(
+                    &mut stats.base_tpot_ewma_ms,
+                    &mut base_ts,
+                    base_sample,
+                    now,
+                    stale_after,
+                    TPOT_HALF_LIFE_SECS,
+                );
+                update_time_decayed_ewma(
+                    &mut stats.tpot_ewma_ms,
+                    &mut stats.tpot_updated_at,
+                    tpot_sample,
+                    now,
+                    stale_after,
+                    TPOT_HALF_LIFE_SECS,
+                );
+            }
+        }
     }
     pub fn node(&self) -> &Arc<Node> {
         &self.node
@@ -1220,11 +1550,21 @@ impl NodeLease {
 
 impl Drop for NodeLease {
     fn drop(&mut self) {
-        let own = self.workload.get_mut();
+        let own = self.runtime.get_mut();
         {
             let mut total = self.node.capacity.workload.lock();
-            total.prefill_tokens = total.prefill_tokens.saturating_sub(own.prefill_tokens);
-            total.decode_tokens = total.decode_tokens.saturating_sub(own.decode_tokens);
+            total.prefill_tokens = total
+                .prefill_tokens
+                .saturating_sub(own.workload.prefill_tokens);
+            total.decode_tokens = total
+                .decode_tokens
+                .saturating_sub(own.workload.decode_tokens);
+            total.active_kv_tokens = total
+                .active_kv_tokens
+                .saturating_sub(own.workload.active_kv_tokens);
+            if own.decoding {
+                total.decoding_requests = total.decoding_requests.saturating_sub(1);
+            }
         }
         self.node.capacity.active.fetch_sub(1, Ordering::AcqRel);
         let half_open_released = self
@@ -1237,6 +1577,28 @@ impl Drop for NodeLease {
             self.node.notify_state_change();
         }
     }
+}
+
+fn update_time_decayed_ewma(
+    current: &mut f64,
+    updated_at: &mut Option<Instant>,
+    sample: f64,
+    now: Instant,
+    stale_after: Duration,
+    half_life_secs: f64,
+) {
+    match *updated_at {
+        Some(prev) if now.saturating_duration_since(prev) <= stale_after && *current > 0.0 => {
+            let dt = now.saturating_duration_since(prev).as_secs_f64();
+            let decay = (-dt * std::f64::consts::LN_2 / half_life_secs.max(0.1)).exp();
+            let alpha = (1.0 - decay).clamp(0.18, 0.75);
+            *current = alpha.mul_add(sample, (1.0 - alpha) * *current);
+        }
+        _ => {
+            *current = sample;
+        }
+    }
+    *updated_at = Some(now);
 }
 
 fn update_ewma(current: &mut f64, sample: f64) {
