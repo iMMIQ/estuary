@@ -484,10 +484,14 @@ pub(super) fn decode_event(event: &Value) -> Option<Result<CacheMutation>> {
 }
 
 fn decode_stored(map: &[(Value, Value)]) -> Result<Option<CacheMutation>> {
-    if !is_local_gpu_event(map) || has_special_cache_keys(map) {
+    if !is_local_gpu_event(map) {
         return Ok(None);
     }
     let hashes = hashes_field(map, "block_hashes")?;
+    let group = optional_group(map)?;
+    if has_special_cache_keys(map) {
+        return Ok(Some(CacheMutation::Ignore { hashes, group }));
+    }
     let parent = match field(map, "parent_block_hash") {
         None | Some(Value::Nil) => None,
         Some(value) => Some(decode_hash(value)?),
@@ -495,7 +499,6 @@ fn decode_stored(map: &[(Value, Value)]) -> Result<Option<CacheMutation>> {
     let token_ids = integer_array(field_required(map, "token_ids")?)?;
     let block_size = usize::try_from(unsigned(field_required(map, "block_size")?)?)
         .context("KV block size does not fit usize")?;
-    let group = optional_group(map)?;
     Ok(Some(CacheMutation::Store {
         hashes,
         parent,

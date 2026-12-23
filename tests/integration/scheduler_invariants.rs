@@ -9,9 +9,12 @@ use std::{
 
 use common::{healthy_node_for_model, strict_health};
 use estuary::{
-    config::{NodeConfig, PrefixConfig, ProviderConfig, ProviderKind, RoutingConfig},
+    config::{
+        CircuitBreakerConfig, HealthConfig, NodeConfig, PrefixConfig, ProviderConfig, ProviderKind,
+        RoutingConfig,
+    },
     error::GatewayError,
-    node::{HealthState, Node},
+    node::{CircuitState, HealthState, Node},
     prefix,
     scheduler::Scheduler,
 };
@@ -761,4 +764,224 @@ fn routing_text_is_canonical_across_object_key_order() {
 
     assert_eq!(matched.best_nodes(), ["node"]);
     assert_eq!(matched.matched_chars, matched.input_chars);
+}
+
+#[tokio::test]
+async fn equal_score_subset_rotates_evenly_regardless_of_other_candidates() {
+    let nodes = (0..8)
+        .map(|index| healthy_node(&format!("node-{index}"), 4))
+        .collect::<Vec<_>>();
+    for node in &nodes[..2] {
+        node.record_request_success(Duration::from_millis(10));
+    }
+    for node in &nodes[2..] {
+        node.record_request_success(Duration::from_millis(500));
+    }
+    let scheduler = Scheduler::new(nodes, RoutingConfig::default());
+    let mut counts = HashMap::new();
+
+    for _ in 0..200 {
+        let selected = scheduler
+            .acquire(
+                Some("model"),
+                prefix::PrefixInput::default(),
+                &HashSet::new(),
+                128,
+            )
+            .await
+            .unwrap();
+        *counts.entry(selected.node.id().to_owned()).or_insert(0) += 1;
+        selected.lease.record_success(Duration::from_millis(10));
+    }
+
+    assert_eq!(counts.get("node-0"), Some(&100));
+    assert_eq!(counts.get("node-1"), Some(&100));
+    assert_eq!(counts.len(), 2);
+}
+
+#[tokio::test]
+async fn stale_exploration_recovery_resets_ewma_instead_of_re_starving_node() {
+    let stale = healthy_node("stale", 4);
+    let fresh = healthy_node("fresh", 4);
+    let scheduler = Scheduler::new(
+        vec![Arc::clone(&stale), Arc::clone(&fresh)],
+        RoutingConfig {
+            request_stats_stale_ms: 15,
+            ..RoutingConfig::default()
+        },
+    );
+    stale.record_request_success(Duration::from_secs(2));
+    stale.record_overload();
+    fresh.record_request_success(Duration::from_millis(10));
+
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    fresh.record_request_success(Duration::from_millis(10));
+
+    let exploration = scheduler
+        .acquire(
+            Some("model"),
+            prefix::PrefixInput::default(),
+            &HashSet::new(),
+            128,
+        )
+        .await
+        .unwrap();
+    assert_eq!(exploration.node.id(), "stale");
+    exploration.lease.record_success(Duration::from_millis(10));
+    drop(exploration);
+
+    let (latency_ms, error_ewma) = stale
+        .score_stats(Duration::from_secs(1))
+        .expect("fresh stats after recovery");
+    assert!((latency_ms - 10.0).abs() < 1e-6);
+    assert_eq!(error_ewma, 0.0);
+
+    let mut counts = HashMap::new();
+    for _ in 0..20 {
+        let selected = scheduler
+            .acquire(
+                Some("model"),
+                prefix::PrefixInput::default(),
+                &HashSet::new(),
+                128,
+            )
+            .await
+            .unwrap();
+        *counts.entry(selected.node.id().to_owned()).or_insert(0) += 1;
+        selected.lease.record_success(Duration::from_millis(10));
+    }
+    assert_eq!(counts.get("stale"), Some(&10));
+    assert_eq!(counts.get("fresh"), Some(&10));
+}
+
+#[tokio::test]
+async fn circuit_open_expiry_and_half_open_recovery_wake_queued_waiters() {
+    let circuit = CircuitBreakerConfig {
+        failure_threshold: 1,
+        open_ms: 25,
+        half_open_max_requests: 1,
+        half_open_success_threshold: 2,
+    };
+    let health = HealthConfig {
+        passive_failure_threshold: 100,
+        ..HealthConfig::default()
+    };
+    let recovering = Node::from_config_with_policies(
+        &NodeConfig {
+            id: "recovering".to_owned(),
+            base_url: "http://recovering.invalid/v1".to_owned(),
+            models: HashMap::from([("model".to_owned(), "model".to_owned())]),
+            max_concurrency: 4,
+            ..NodeConfig::default()
+        },
+        true,
+        circuit,
+    )
+    .unwrap();
+    recovering.record_probe_success(&health);
+    let busy = healthy_node("busy", 1);
+
+    let scheduler = Arc::new(Scheduler::new(
+        vec![Arc::clone(&recovering), Arc::clone(&busy)],
+        routing(8),
+    ));
+    let held_busy = busy.try_acquire(Arc::new(Notify::new())).unwrap();
+
+    // Open `recovering`'s circuit with one passive failure.
+    let failed = recovering.try_acquire(Arc::new(Notify::new())).unwrap();
+    failed.record_failure("upstream 500", &health);
+    drop(failed);
+    assert_eq!(recovering.circuit_state(), CircuitState::Open);
+
+    // Waiter queues on `busy` while `recovering` is open, then wakes when open_ms elapses.
+    let excluded = HashSet::new();
+    let mut first_waiter = Box::pin(scheduler.acquire(
+        Some("model"),
+        prefix::PrefixInput::default(),
+        &excluded,
+        128,
+    ));
+    assert!(matches!(poll!(first_waiter.as_mut()), Poll::Pending));
+
+    let first_probe = tokio::time::timeout(Duration::from_millis(250), first_waiter.as_mut())
+        .await
+        .expect("circuit open expiry should wake queued waiter")
+        .expect("first half-open probe");
+    assert_eq!(first_probe.node.id(), "recovering");
+    assert_eq!(recovering.circuit_state(), CircuitState::HalfOpen);
+
+    // While the single half-open slot is occupied, a second waiter queues on `busy`.
+    let mut second_waiter = Box::pin(scheduler.acquire(
+        Some("model"),
+        prefix::PrefixInput::default(),
+        &excluded,
+        128,
+    ));
+    assert!(matches!(poll!(second_waiter.as_mut()), Poll::Pending));
+
+    // Completing probe 1 frees the half-open slot and wakes waiter 2 for probe 2.
+    first_probe.lease.record_success(Duration::from_millis(5));
+    drop(first_probe);
+    let second_probe = tokio::time::timeout(Duration::from_millis(250), second_waiter.as_mut())
+        .await
+        .expect("half-open slot release should wake queued waiter")
+        .expect("second half-open probe");
+    assert_eq!(second_probe.node.id(), "recovering");
+
+    // While probe 2 is in flight, waiter 3 queues; closing the circuit wakes waiter 3 immediately.
+    let mut third_waiter = Box::pin(scheduler.acquire(
+        Some("model"),
+        prefix::PrefixInput::default(),
+        &excluded,
+        128,
+    ));
+    assert!(matches!(poll!(third_waiter.as_mut()), Poll::Pending));
+
+    second_probe.lease.record_success(Duration::from_millis(5));
+    assert_eq!(recovering.circuit_state(), CircuitState::Closed);
+    let closed_selection = tokio::time::timeout(Duration::from_millis(250), third_waiter.as_mut())
+        .await
+        .expect("closing circuit should wake queued waiter immediately")
+        .expect("selection after circuit closed");
+    assert_eq!(closed_selection.node.id(), "recovering");
+
+    drop((closed_selection, second_probe, held_busy));
+}
+
+#[tokio::test]
+async fn vllm_waiting_watermark_wakes_waiter_when_telemetry_becomes_stale() {
+    let node = Node::from_config(&NodeConfig {
+        id: "stale-vllm".to_owned(),
+        base_url: "http://stale-vllm.invalid/v1".to_owned(),
+        models: HashMap::from([("model".to_owned(), "model".to_owned())]),
+        max_concurrency: 4,
+        provider: ProviderConfig {
+            kind: ProviderKind::Vllm,
+            monitor_interval_ms: 100,
+            telemetry_stale_ms: 25,
+            waiting_threshold: 2,
+            ..ProviderConfig::default()
+        },
+        ..NodeConfig::default()
+    })
+    .unwrap();
+    node.record_vllm_ready("0.25.0".to_owned());
+    node.record_probe_success(&strict_health());
+    node.record_vllm_telemetry(1, 2, None);
+
+    let scheduler = Scheduler::new(vec![Arc::clone(&node)], RoutingConfig::default());
+    let excluded = HashSet::new();
+    let mut waiting = Box::pin(scheduler.acquire(
+        Some("model"),
+        prefix::PrefixInput::default(),
+        &excluded,
+        128,
+    ));
+    assert!(matches!(poll!(waiting.as_mut()), Poll::Pending));
+
+    let selected = tokio::time::timeout(Duration::from_millis(250), waiting.as_mut())
+        .await
+        .expect("stale vLLM waiting telemetry must release queued waiter")
+        .expect("vLLM node selection after telemetry staleness");
+    assert_eq!(selected.node.id(), "stale-vllm");
 }

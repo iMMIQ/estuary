@@ -21,7 +21,7 @@ use crate::{
     config::RoutingConfig,
     error::GatewayError,
     kv_cache::ExactCacheDirectory,
-    node::{HealthState, Node, NodeLease, NodeReservation},
+    node::{HealthState, LifecycleState, Node, NodeLease, NodeReservation},
     prefix::{PrefixDirectory, PrefixInput, PrefixMatch},
 };
 
@@ -160,7 +160,9 @@ impl Scheduler {
     pub fn new(nodes: Vec<Arc<Node>>, config: RoutingConfig) -> Self {
         let prefix = Arc::new(PrefixDirectory::new(&config.prefix));
         let exact_cache = Arc::new(ExactCacheDirectory::default());
+        let notify = Arc::new(Notify::new());
         for node in &nodes {
+            node.bind_scheduler_policy(Arc::clone(&notify), config.request_stats_stale_ms);
             configure_exact_cache(&exact_cache, node);
         }
         let queue_max_requests = config.queue_max_requests;
@@ -170,7 +172,7 @@ impl Scheduler {
             config,
             prefix,
             exact_cache,
-            notify: Arc::new(Notify::new()),
+            notify,
             idle_notify: Arc::new(Notify::new()),
             queue_slots: Arc::new(Semaphore::new(queue_max_requests)),
             queue_kib: Arc::new(Semaphore::new(queue_max_kib)),
@@ -240,6 +242,19 @@ impl Scheduler {
                 }
             }
 
+            let next_wakeup = self.next_state_wakeup(model, excluded);
+            let timed_wakeup = async {
+                if let Some(deadline) = next_wakeup {
+                    let remaining = deadline
+                        .saturating_duration_since(std::time::Instant::now())
+                        .max(Duration::from_millis(1));
+                    tokio::time::sleep(remaining).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
+            tokio::pin!(timed_wakeup);
+
             tokio::select! {
                 biased;
                 acquired = acquisitions.next(), if !acquisitions.is_empty() => {
@@ -264,6 +279,7 @@ impl Scheduler {
                     return Ok(candidate.into_selection(lease, prefix_input.generations()));
                 }
                 () = state_changed => {}
+                () = &mut timed_wakeup, if next_wakeup.is_some() => {}
             }
         }
     }
@@ -286,6 +302,30 @@ impl Scheduler {
             bytes: Some(bytes),
             reserved_kib: body_kib as usize,
         }
+    }
+
+    fn next_state_wakeup(
+        &self,
+        model: Option<&str>,
+        excluded: &HashSet<String>,
+    ) -> Option<std::time::Instant> {
+        self.nodes
+            .read()
+            .iter()
+            .filter(|node| {
+                !excluded.contains(node.id())
+                    && node.upstream_model(model).is_some()
+                    && node.lifecycle() == LifecycleState::Serving
+                    && node.is_health_state_routable(node.health())
+                    && node.provider_is_ready()
+            })
+            .filter_map(
+                |node| match (node.circuit_open_until(), node.vllm_waiting_stale_at()) {
+                    (Some(open_until), Some(stale_at)) => Some(open_until.min(stale_at)),
+                    (open_until, stale_at) => open_until.or(stale_at),
+                },
+            )
+            .min()
     }
 
     fn try_acquire(
@@ -376,16 +416,20 @@ impl Scheduler {
 
         self.apply_cache_affinity(&mut candidates, prefix_input, &prefix_match);
 
-        candidates.sort_by(|left, right| left.node.id().cmp(right.node.id()));
-        if !candidates.is_empty() {
-            let offset = self.tie_breaker.fetch_add(1, AtomicOrdering::Relaxed) % candidates.len();
-            candidates.rotate_left(offset);
-        }
         candidates.sort_by(|left, right| {
-            left.score
-                .partial_cmp(&right.score)
-                .unwrap_or(Ordering::Equal)
+            score_cmp(left.score, right.score).then_with(|| left.node.id().cmp(right.node.id()))
         });
+        let mut ticket = None;
+        for group in candidates
+            .chunk_by_mut(|left, right| score_cmp(left.score, right.score) == Ordering::Equal)
+        {
+            if group.len() > 1 {
+                let offset = *ticket
+                    .get_or_insert_with(|| self.tie_breaker.fetch_add(1, AtomicOrdering::Relaxed))
+                    % group.len();
+                group.rotate_left(offset);
+            }
+        }
         Ok(candidates)
     }
 
@@ -568,6 +612,7 @@ impl Scheduler {
                 node.id()
             )));
         }
+        node.bind_scheduler_policy(Arc::clone(&self.notify), self.config.request_stats_stale_ms);
         configure_exact_cache(&self.exact_cache, &node);
         nodes.push(node);
         nodes.sort_by(|left, right| left.id().cmp(right.id()));
@@ -585,6 +630,8 @@ impl Scheduler {
             )));
         };
         let replacement = node.with_live_runtime(&nodes[index]);
+        replacement
+            .bind_scheduler_policy(Arc::clone(&self.notify), self.config.request_stats_stale_ms);
         let previous = std::mem::replace(&mut nodes[index], Arc::clone(&replacement));
         previous.retire();
         replacement.resize_capacity();
@@ -609,6 +656,12 @@ impl Scheduler {
         self.notify.notify_waiters();
         Some(node)
     }
+}
+
+fn score_cmp(left: f64, right: f64) -> Ordering {
+    left.is_nan()
+        .cmp(&right.is_nan())
+        .then_with(|| left.partial_cmp(&right).unwrap_or(Ordering::Equal))
 }
 
 fn configure_exact_cache(exact_cache: &ExactCacheDirectory, node: &Node) {

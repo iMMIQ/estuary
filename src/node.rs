@@ -19,7 +19,9 @@ use parking_lot::Mutex;
 use tokio::sync::Notify;
 use url::Url;
 
-use crate::config::{CircuitBreakerConfig, HealthConfig, NodeConfig, ProviderConfig, ProviderKind};
+use crate::config::{
+    CircuitBreakerConfig, HealthConfig, NodeConfig, ProviderConfig, ProviderKind, RoutingConfig,
+};
 use crate::time::unix_millis;
 
 const EWMA_ALPHA: f64 = 0.20;
@@ -73,6 +75,7 @@ struct ProviderRuntime {
     prefix_cache_hits_total: Option<f64>,
     preemptions_total: Option<f64>,
     telemetry_updated_unix_ms: Option<u64>,
+    telemetry_updated_at: Option<Instant>,
     compatibility_error: Option<String>,
     telemetry_error: Option<String>,
     kv_event_error: Option<String>,
@@ -94,6 +97,7 @@ impl ProviderRuntime {
             prefix_cache_hits_total: None,
             preemptions_total: None,
             telemetry_updated_unix_ms: None,
+            telemetry_updated_at: None,
             compatibility_error: None,
             telemetry_error: None,
             kv_event_error: None,
@@ -101,8 +105,8 @@ impl ProviderRuntime {
     }
 
     fn is_fresh(&self, stale_ms: u64) -> bool {
-        self.telemetry_updated_unix_ms
-            .is_some_and(|updated| unix_millis().saturating_sub(updated) <= stale_ms)
+        self.telemetry_updated_at
+            .is_some_and(|updated| updated.elapsed() <= Duration::from_millis(stale_ms))
     }
 }
 
@@ -181,6 +185,8 @@ pub struct Node {
     retired: AtomicBool,
     retired_notify: Notify,
     circuit_config: CircuitBreakerConfig,
+    request_stats_stale_ms: AtomicU64,
+    state_notify: Mutex<Option<Arc<Notify>>>,
     engine: Arc<EngineRuntime>,
     capacity: Arc<CapacityRuntime>,
     health: Arc<AtomicU8>,
@@ -309,6 +315,8 @@ impl Node {
             retired: AtomicBool::new(false),
             retired_notify: Notify::new(),
             circuit_config,
+            request_stats_stale_ms: AtomicU64::new(RoutingConfig::default().request_stats_stale_ms),
+            state_notify: Mutex::new(None),
             engine: Arc::new(EngineRuntime::default()),
             capacity: Arc::new(CapacityRuntime {
                 capacity: Capacity::new(config.max_concurrency),
@@ -359,6 +367,10 @@ impl Node {
             retired: AtomicBool::new(false),
             retired_notify: Notify::new(),
             circuit_config: self.circuit_config.clone(),
+            request_stats_stale_ms: AtomicU64::new(
+                previous.request_stats_stale_ms.load(Ordering::Relaxed),
+            ),
+            state_notify: Mutex::new(previous.state_notify.lock().clone()),
             engine: Arc::clone(if same_engine {
                 &previous.engine
             } else {
@@ -375,6 +387,26 @@ impl Node {
 
     pub(crate) fn resize_capacity(&self) {
         self.capacity.capacity.resize(self.max_concurrency);
+    }
+
+    pub(crate) fn bind_scheduler_policy(
+        &self,
+        state_notify: Arc<Notify>,
+        request_stats_stale_ms: u64,
+    ) {
+        *self.state_notify.lock() = Some(state_notify);
+        self.request_stats_stale_ms
+            .store(request_stats_stale_ms.max(1), Ordering::Relaxed);
+    }
+
+    fn notify_state_change(&self) {
+        if let Some(notify) = self.state_notify.lock().clone() {
+            notify.notify_waiters();
+        }
+    }
+
+    fn stats_stale_after(&self) -> Duration {
+        Duration::from_millis(self.request_stats_stale_ms.load(Ordering::Relaxed))
     }
 
     pub(crate) fn apply_headers(
@@ -526,6 +558,7 @@ impl Node {
         runtime.version = version;
         runtime.compatibility_error = Some(error);
         runtime.telemetry_updated_unix_ms = None;
+        runtime.telemetry_updated_at = None;
         changed
     }
 
@@ -554,6 +587,7 @@ impl Node {
     }
 
     pub(crate) fn record_vllm_metrics(&self, telemetry: VllmMetricsSnapshot) {
+        let now = Instant::now();
         let updated_at = unix_millis();
         let prefix_queries =
             sum_counter_kind(&telemetry.counter_series, CounterKind::PrefixQueries);
@@ -562,7 +596,7 @@ impl Node {
         let mut runtime = self.provider_runtime.lock();
         runtime.counters.update(
             telemetry.counter_series,
-            Instant::now(),
+            now,
             Duration::from_millis(self.provider.telemetry_stale_ms),
         );
         runtime.running = telemetry.running;
@@ -572,6 +606,7 @@ impl Node {
         runtime.prefix_cache_hits_total = prefix_hits;
         runtime.preemptions_total = preemptions;
         runtime.telemetry_updated_unix_ms = Some(updated_at);
+        runtime.telemetry_updated_at = Some(now);
         runtime.telemetry_error = None;
     }
 
@@ -596,6 +631,28 @@ impl Node {
         runtime
             .is_fresh(self.provider.telemetry_stale_ms)
             .then_some(runtime.waiting)
+    }
+
+    pub(crate) fn vllm_waiting_stale_at(&self) -> Option<Instant> {
+        if self.provider.kind != ProviderKind::Vllm {
+            return None;
+        }
+        let runtime = self.provider_runtime.lock();
+        let updated = runtime.telemetry_updated_at?;
+        let stale_after = Duration::from_millis(self.provider.telemetry_stale_ms);
+        if updated.elapsed() <= stale_after && runtime.waiting >= self.provider.waiting_threshold {
+            updated.checked_add(stale_after)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn circuit_open_until(&self) -> Option<Instant> {
+        let mut circuit = self.engine.circuit.lock();
+        Self::refresh_circuit_locked(&mut circuit);
+        (circuit.state == CircuitState::Open)
+            .then_some(circuit.opened_until)
+            .flatten()
     }
 
     pub fn upstream_model(&self, public_model: Option<&str>) -> Option<Option<String>> {
@@ -701,21 +758,27 @@ impl Node {
         }
     }
 
-    fn release_circuit_ticket(&self, ticket: CircuitTicket) {
+    fn release_circuit_ticket(&self, ticket: CircuitTicket) -> bool {
         if !ticket.half_open {
-            return;
+            return false;
         }
         let mut circuit = self.engine.circuit.lock();
         if circuit.state == CircuitState::HalfOpen && circuit.epoch == ticket.epoch {
-            circuit.half_open_in_flight = circuit.half_open_in_flight.saturating_sub(1);
+            let previous = circuit.half_open_in_flight;
+            circuit.half_open_in_flight = previous.saturating_sub(1);
+            return circuit.half_open_in_flight < previous;
         }
+        false
     }
 
-    fn record_circuit_success(&self, ticket: Option<CircuitTicket>) {
+    fn record_circuit_success(&self, ticket: Option<CircuitTicket>) -> bool {
         let mut circuit = self.engine.circuit.lock();
         Self::refresh_circuit_locked(&mut circuit);
         match circuit.state {
-            CircuitState::Closed => circuit.consecutive_failures = 0,
+            CircuitState::Closed => {
+                circuit.consecutive_failures = 0;
+                false
+            }
             CircuitState::HalfOpen
                 if ticket
                     .is_some_and(|ticket| ticket.half_open && ticket.epoch == circuit.epoch) =>
@@ -729,13 +792,16 @@ impl Node {
                     circuit.opened_until = None;
                     circuit.opened_until_unix_ms = None;
                     circuit.epoch = circuit.epoch.wrapping_add(1);
+                    true
+                } else {
+                    false
                 }
             }
-            CircuitState::Open | CircuitState::HalfOpen => {}
+            CircuitState::Open | CircuitState::HalfOpen => false,
         }
     }
 
-    fn record_circuit_failure(&self, ticket: Option<CircuitTicket>) {
+    fn record_circuit_failure(&self, ticket: Option<CircuitTicket>) -> bool {
         let mut circuit = self.engine.circuit.lock();
         Self::refresh_circuit_locked(&mut circuit);
         let should_open = match circuit.state {
@@ -757,6 +823,7 @@ impl Node {
             circuit.opened_until_unix_ms = Some(now.saturating_add(self.circuit_config.open_ms));
             circuit.epoch = circuit.epoch.wrapping_add(1);
         }
+        should_open
     }
 
     pub fn try_acquire(self: &Arc<Self>, idle_notify: Arc<Notify>) -> Option<NodeLease> {
@@ -834,18 +901,39 @@ impl Node {
     }
 
     fn record_request_success_with_ticket(&self, latency: Duration, ticket: Option<CircuitTicket>) {
+        let stale_after = self.stats_stale_after();
         let mut stats = self.engine.stats.lock();
-        update_ewma(&mut stats.latency_ewma_ms, latency.as_secs_f64() * 1_000.0);
-        stats.error_ewma *= 1.0 - EWMA_ALPHA;
+        let sample = latency.as_secs_f64() * 1_000.0;
+        if stats
+            .request_stats_updated_at
+            .is_none_or(|updated| updated.elapsed() > stale_after)
+        {
+            stats.latency_ewma_ms = sample;
+            stats.error_ewma = 0.0;
+        } else {
+            update_ewma(&mut stats.latency_ewma_ms, sample);
+            stats.error_ewma *= 1.0 - EWMA_ALPHA;
+        }
         stats.request_stats_updated_at = Some(Instant::now());
         stats.consecutive_passive_failures = 0;
         drop(stats);
-        self.record_circuit_success(ticket);
+        if self.record_circuit_success(ticket) {
+            self.notify_state_change();
+        }
     }
 
     pub fn record_overload(&self) {
+        let stale_after = self.stats_stale_after();
         let mut stats = self.engine.stats.lock();
-        stats.error_ewma = ewma(stats.error_ewma, 0.5);
+        if stats
+            .request_stats_updated_at
+            .is_none_or(|updated| updated.elapsed() > stale_after)
+        {
+            stats.latency_ewma_ms = 0.0;
+            stats.error_ewma = ewma(0.0, 0.5);
+        } else {
+            stats.error_ewma = ewma(stats.error_ewma, 0.5);
+        }
         stats.request_stats_updated_at = Some(Instant::now());
     }
 
@@ -875,8 +963,18 @@ impl Node {
         health: &HealthConfig,
         ticket: Option<CircuitTicket>,
     ) {
+        let stale_after = self.stats_stale_after();
         let mut stats = self.engine.stats.lock();
-        stats.error_ewma = ewma(stats.error_ewma, 1.0);
+        let previous_health = self.health();
+        if stats
+            .request_stats_updated_at
+            .is_none_or(|updated| updated.elapsed() > stale_after)
+        {
+            stats.latency_ewma_ms = 0.0;
+            stats.error_ewma = ewma(0.0, 1.0);
+        } else {
+            stats.error_ewma = ewma(stats.error_ewma, 1.0);
+        }
         stats.request_stats_updated_at = Some(Instant::now());
         stats.consecutive_passive_failures = stats.consecutive_passive_failures.saturating_add(1);
         let failures = stats.consecutive_passive_failures;
@@ -886,8 +984,12 @@ impl Node {
             message.into(),
             &mut stats,
         );
+        let health_changed = self.health() != previous_health;
         drop(stats);
-        self.record_circuit_failure(ticket);
+        let circuit_opened = self.record_circuit_failure(ticket);
+        if health_changed || circuit_opened {
+            self.notify_state_change();
+        }
     }
 
     pub fn record_probe_success(&self, health: &HealthConfig) {
@@ -1069,15 +1171,32 @@ impl NodeLease {
             total.prefill_tokens = total.prefill_tokens.saturating_sub(own.prefill_tokens);
             own.prefill_tokens = 0;
         }
+        let stale_after = self.node.stats_stale_after();
         let mut stats = self.node.engine.stats.lock();
-        update_ewma(&mut stats.ttft_ewma_ms, latency.as_secs_f64() * 1_000.0);
+        let sample = latency.as_secs_f64() * 1_000.0;
+        if stats
+            .ttft_updated_at
+            .is_none_or(|updated| updated.elapsed() > stale_after)
+        {
+            stats.ttft_ewma_ms = sample;
+        } else {
+            update_ewma(&mut stats.ttft_ewma_ms, sample);
+        }
         stats.ttft_updated_at = Some(Instant::now());
     }
 
     pub(crate) fn record_output_tokens(&self, tokens: usize) {
+        let stale_after = self.node.stats_stale_after();
         let mut stats = self.node.engine.stats.lock();
-        let per_generation = tokens.div_ceil(self.generations.load(Ordering::Relaxed));
-        update_ewma(&mut stats.output_tokens_ewma, per_generation as f64);
+        let per_generation = tokens.div_ceil(self.generations.load(Ordering::Relaxed)) as f64;
+        if stats
+            .output_updated_at
+            .is_none_or(|updated| updated.elapsed() > stale_after)
+        {
+            stats.output_tokens_ewma = per_generation;
+        } else {
+            update_ewma(&mut stats.output_tokens_ewma, per_generation);
+        }
         stats.output_updated_at = Some(Instant::now());
     }
     pub fn node(&self) -> &Arc<Node> {
@@ -1108,11 +1227,15 @@ impl Drop for NodeLease {
             total.decode_tokens = total.decode_tokens.saturating_sub(own.decode_tokens);
         }
         self.node.capacity.active.fetch_sub(1, Ordering::AcqRel);
-        if let Some(ticket) = self.circuit_ticket.take() {
-            self.node.release_circuit_ticket(ticket);
-        }
+        let half_open_released = self
+            .circuit_ticket
+            .take()
+            .is_some_and(|ticket| self.node.release_circuit_ticket(ticket));
         drop(self.permit.take());
         self.idle_notify.notify_waiters();
+        if half_open_released {
+            self.node.notify_state_change();
+        }
     }
 }
 

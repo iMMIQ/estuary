@@ -1378,3 +1378,115 @@ async fn retired_model_family_does_not_override_chat_conversion() {
         "hello"
     );
 }
+
+#[tokio::test]
+async fn message_count_tokens_does_not_reserve_generation_workload() {
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let upstream = TestServer::spawn(Router::new().route(
+        "/v1/chat/completions/render",
+        post({
+            let started = Arc::clone(&started);
+            let release = Arc::clone(&release);
+            move || {
+                let started = Arc::clone(&started);
+                let release = Arc::clone(&release);
+                async move {
+                    started.notify_one();
+                    release.notified().await;
+                    Json(json!({"token_ids": [1, 2, 3, 4]}))
+                }
+            }
+        }),
+    ))
+    .await;
+    let gateway = Gateway::build(gateway_settings(vec![node(
+        "n",
+        &upstream,
+        [("public", "upstream")],
+    )]))
+    .expect("build gateway");
+    let public = TestServer::spawn(gateway.public_router()).await;
+    let admin = TestServer::spawn(gateway.admin_router()).await;
+    let client = test_client();
+
+    let count_task = tokio::spawn({
+        let client = client.clone();
+        let url = public.url("/v1/messages/count_tokens");
+        async move {
+            client
+                .post(url)
+                .json(&json!({
+                    "model": "public",
+                    "messages": [{"role": "user", "content": "x".repeat(4_096)}]
+                }))
+                .send()
+                .await
+                .unwrap()
+        }
+    });
+
+    timeout(IO_TIMEOUT, started.notified())
+        .await
+        .expect("count_tokens request should reach upstream");
+    let nodes: Value = client
+        .get(admin.url("/admin/nodes"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let runtime = &nodes["nodes"][0];
+    assert_eq!(runtime["active"], 1);
+    assert_eq!(runtime["pending_prefill_tokens"], 0);
+    assert_eq!(runtime["pending_decode_tokens"], 0);
+
+    release.notify_one();
+    let response = timeout(IO_TIMEOUT, count_task).await.unwrap().unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn configured_4xx_retry_status_does_not_record_success_after_overload() {
+    let upstream = TestServer::spawn(Router::new().route(
+        "/v1/chat/completions",
+        post(|| async {
+            (
+                StatusCode::REQUEST_TIMEOUT,
+                Json(json!({"error": {"message": "slow client", "type": "timeout"}})),
+            )
+        }),
+    ))
+    .await;
+    let mut settings = gateway_settings(vec![node("n", &upstream, [("public", "upstream")])]);
+    settings.retry.max_attempts = 1;
+    settings.retry.statuses = vec![408];
+    let gateway = Gateway::build(settings).expect("build gateway");
+    let public = TestServer::spawn(gateway.public_router()).await;
+    let admin = TestServer::spawn(gateway.admin_router()).await;
+    let client = test_client();
+
+    let response = client
+        .post(public.url("/v1/chat/completions"))
+        .json(&json!({"model": "public", "messages": [{"role": "user", "content": "hi"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
+
+    let nodes: Value = client
+        .get(admin.url("/admin/nodes"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let error_ewma = nodes["nodes"][0]["error_ewma"].as_f64().unwrap();
+    assert!(
+        (error_ewma - 0.1).abs() < 1e-6,
+        "408 configured as retryable should keep overload error_ewma (0.1), got {error_ewma}"
+    );
+    assert_eq!(nodes["nodes"][0]["latency_ewma_ms"].as_f64().unwrap(), 0.0);
+}

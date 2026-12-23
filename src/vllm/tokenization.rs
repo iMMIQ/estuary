@@ -6,7 +6,10 @@ use reqwest::Client;
 use serde::Deserialize;
 use serde_json::{Map, Value as JsonValue};
 
-use crate::{node::Node, prefix::has_media};
+use crate::{
+    node::Node,
+    prefix::{CanonicalObject, has_media},
+};
 
 use super::{
     MAX_MANAGEMENT_BODY_BYTES, MAX_TOKENIZATION_CACHE_BYTES, TOKENIZATION_CACHE_ENTRY_OVERHEAD,
@@ -171,7 +174,7 @@ pub(super) fn tokenization_key(
         hasher.update(&[0]);
     }
     hasher.update(&generation.to_le_bytes());
-    let _ = serde_json::to_writer(&mut hasher, payload);
+    let _ = serde_json::to_writer(&mut hasher, &CanonicalObject(payload));
     *hasher.finalize().as_bytes()
 }
 

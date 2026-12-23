@@ -33,6 +33,9 @@ pub(super) async fn run_node_monitor(
     let mut interval =
         tokio::time::interval(Duration::from_millis(node.provider().monitor_interval_ms));
     interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut waiting_was_blocked = node
+        .fresh_vllm_waiting()
+        .is_some_and(|waiting| waiting >= node.provider().waiting_threshold);
     let mut tick = 0_u64;
     loop {
         tokio::select! {
@@ -46,7 +49,7 @@ pub(super) async fn run_node_monitor(
                     break;
                 }
                 let provider_was_ready = node.provider_is_ready();
-                let waiting_was_blocked = node
+                waiting_was_blocked |= node
                     .fresh_vllm_waiting()
                     .is_some_and(|waiting| waiting >= node.provider().waiting_threshold);
                 let generation = node.provider_generation();
@@ -65,6 +68,7 @@ pub(super) async fn run_node_monitor(
                 if provider_became_ready || (waiting_was_blocked && !waiting_is_blocked) {
                     notify.notify_waiters();
                 }
+                waiting_was_blocked = waiting_is_blocked;
                 tick = tick.wrapping_add(1);
             }
         }

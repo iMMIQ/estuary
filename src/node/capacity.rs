@@ -40,6 +40,7 @@ impl Capacity {
 
     pub(super) fn resize(&self, limit: usize) {
         let mut state = self.state.lock();
+        self.limit.store(limit, Ordering::Release);
         if limit > state.limit {
             let increase = limit - state.limit;
             let repaid = increase.min(state.debt);
@@ -51,7 +52,6 @@ impl Capacity {
             state.debt += decrease - removed;
         }
         state.limit = limit;
-        self.limit.store(limit, Ordering::Release);
     }
 
     pub(super) fn try_acquire(self: &Arc<Self>) -> Option<CapacityPermit> {

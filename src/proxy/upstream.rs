@@ -196,9 +196,9 @@ pub(super) async fn proxy_with_retries(
             });
         }
         let configured_retry_status = state.settings.retry.statuses.contains(&status.as_u16());
-        if status == StatusCode::TOO_MANY_REQUESTS
-            || (configured_retry_status && !status.is_server_error())
-        {
+        let overloaded = status == StatusCode::TOO_MANY_REQUESTS
+            || (configured_retry_status && !status.is_server_error());
+        if overloaded {
             selection.lease.record_overload();
         } else if status.is_server_error() {
             selection.lease.record_failure(
@@ -238,7 +238,7 @@ pub(super) async fn proxy_with_retries(
             if let Some(admission) = &request.admission {
                 admission.release_bytes();
             }
-            if !status.is_server_error() && status != StatusCode::TOO_MANY_REQUESTS {
+            if !status.is_server_error() && !overloaded {
                 selection.lease.record_success(header_latency);
             }
             return proxy_error_response(

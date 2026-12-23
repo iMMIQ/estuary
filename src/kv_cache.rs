@@ -24,6 +24,10 @@ pub enum CacheMutation {
         block_size: usize,
         group: i64,
     },
+    Ignore {
+        hashes: Vec<BlockHash>,
+        group: i64,
+    },
     Remove {
         hashes: Vec<BlockHash>,
         group: i64,
@@ -115,6 +119,7 @@ impl ExactCacheDirectory {
                     block_size,
                     group,
                 } => node.store(group, hashes, parent.as_ref(), &token_ids, block_size),
+                CacheMutation::Ignore { hashes, group } => node.ignore(group, hashes),
                 CacheMutation::Remove { hashes, group } => {
                     node.remove(group, &hashes);
                     Ok(())
@@ -205,6 +210,7 @@ struct NodeCache {
     groups: HashMap<i64, TokenTrie>,
     authoritative: bool,
     block_count: usize,
+    ignored_block_count: usize,
     max_blocks: usize,
     directory_bytes: usize,
     max_bytes: usize,
@@ -217,6 +223,7 @@ impl NodeCache {
             groups: HashMap::new(),
             authoritative: false,
             block_count: 0,
+            ignored_block_count: 0,
             max_blocks,
             directory_bytes: 0,
             max_bytes,
@@ -244,6 +251,14 @@ impl NodeCache {
                 hashes.len()
             );
         }
+        if let Some(parent_hash) = parent
+            && self
+                .groups
+                .get(&group)
+                .is_some_and(|trie| trie.ignored_hashes.contains(parent_hash))
+        {
+            return self.ignore(group, hashes);
+        }
 
         let additions = hashes
             .iter()
@@ -254,7 +269,12 @@ impl NodeCache {
             })
             .collect::<HashSet<_>>()
             .len();
-        if self.block_count.saturating_add(additions) > self.max_blocks {
+        if self
+            .block_count
+            .saturating_add(self.ignored_block_count)
+            .saturating_add(additions)
+            > self.max_blocks
+        {
             bail!("vLLM KV directory exceeded its configured block limit");
         }
         let new_group = !self.groups.contains_key(&group);
@@ -277,14 +297,62 @@ impl NodeCache {
         Ok(())
     }
 
+    fn ignore(&mut self, group: i64, hashes: Vec<BlockHash>) -> Result<()> {
+        if hashes.is_empty() {
+            return Ok(());
+        }
+        let additions = hashes
+            .iter()
+            .filter(|hash| {
+                self.groups.get(&group).is_none_or(|trie| {
+                    !trie.hashes.contains_key(*hash) && !trie.ignored_hashes.contains(*hash)
+                })
+            })
+            .collect::<HashSet<_>>()
+            .len();
+        if self
+            .block_count
+            .saturating_add(self.ignored_block_count)
+            .saturating_add(additions)
+            > self.max_blocks
+        {
+            bail!("vLLM KV directory exceeded its configured block limit");
+        }
+        let new_group = !self.groups.contains_key(&group);
+        let group_overhead = usize::from(new_group) * size_of::<(i64, TokenTrie)>();
+        let trie = self.groups.entry(group).or_default();
+        let before = if new_group { 0 } else { trie.memory_bytes };
+        let byte_budget = self
+            .max_bytes
+            .saturating_sub(self.directory_bytes.saturating_add(group_overhead))
+            .saturating_add(before);
+        if trie.memory_bytes > byte_budget {
+            bail!("vLLM KV directory exceeded its configured byte limit");
+        }
+        let ignored = trie.ignore(hashes, byte_budget)?;
+        self.directory_bytes = self
+            .directory_bytes
+            .saturating_add(trie.memory_bytes.saturating_sub(before))
+            .saturating_add(group_overhead);
+        self.ignored_block_count = self.ignored_block_count.saturating_add(ignored);
+        Ok(())
+    }
+
     fn remove(&mut self, group: i64, hashes: &[BlockHash]) {
         let Some(trie) = self.groups.get_mut(&group) else {
             return;
         };
         for hash in hashes {
-            if let Some(removed_bytes) = trie.remove(hash) {
-                self.block_count = self.block_count.saturating_sub(1);
-                self.directory_bytes = self.directory_bytes.saturating_sub(removed_bytes);
+            match trie.remove(hash) {
+                Some(RemovedBlock::Tracked(removed_bytes)) => {
+                    self.block_count = self.block_count.saturating_sub(1);
+                    self.directory_bytes = self.directory_bytes.saturating_sub(removed_bytes);
+                }
+                Some(RemovedBlock::Ignored(removed_bytes)) => {
+                    self.ignored_block_count = self.ignored_block_count.saturating_sub(1);
+                    self.directory_bytes = self.directory_bytes.saturating_sub(removed_bytes);
+                }
+                None => {}
             }
         }
     }
@@ -300,6 +368,7 @@ impl NodeCache {
     fn clear_authoritative(&mut self) {
         self.groups.clear();
         self.block_count = 0;
+        self.ignored_block_count = 0;
         self.directory_bytes = 0;
         self.authoritative = true;
     }
@@ -307,6 +376,7 @@ impl NodeCache {
     fn invalidate(&mut self) {
         self.groups.clear();
         self.block_count = 0;
+        self.ignored_block_count = 0;
         self.directory_bytes = 0;
         self.authoritative = false;
     }
@@ -334,10 +404,17 @@ impl BlockNode {
 }
 
 #[derive(Debug)]
+enum RemovedBlock {
+    Tracked(usize),
+    Ignored(usize),
+}
+
+#[derive(Debug)]
 struct TokenTrie {
     nodes: Vec<Option<BlockNode>>,
     free: Vec<usize>,
     hashes: HashMap<BlockHash, usize>,
+    ignored_hashes: HashSet<BlockHash>,
     block_size: Option<usize>,
     memory_bytes: usize,
 }
@@ -348,6 +425,7 @@ impl Default for TokenTrie {
             nodes: vec![Some(BlockNode::root())],
             free: Vec::new(),
             hashes: HashMap::new(),
+            ignored_hashes: HashSet::new(),
             block_size: None,
             memory_bytes: size_of::<BlockNode>(),
         }
@@ -388,6 +466,9 @@ impl TokenTrie {
                     bail!("vLLM KV hash mapped to conflicting token prefixes");
                 }
                 continue;
+            }
+            if self.ignored_hashes.contains(&hash) {
+                bail!("vLLM KV hash mapped to conflicting token prefixes");
             }
             let next_bytes = self.memory_bytes.saturating_add(hash_memory_bytes(&hash));
             if next_bytes > max_bytes {
@@ -430,24 +511,57 @@ impl TokenTrie {
         Ok(index)
     }
 
-    fn remove(&mut self, hash: &BlockHash) -> Option<usize> {
-        let mut index = self.hashes.remove(hash)?;
-        let before = self.memory_bytes;
-        self.memory_bytes = self.memory_bytes.saturating_sub(hash_memory_bytes(hash));
-        self.node_mut(index).terminals = self.node(index).terminals.saturating_sub(1);
-        while index != 0 && self.node(index).terminals == 0 && self.node(index).children.is_empty()
-        {
-            let removed = self.nodes[index]
-                .take()
-                .expect("active trie index contains a node");
-            let parent = removed.parent.expect("non-root trie node has a parent");
-            let removed_bytes = block_node_memory_bytes(&removed.edge);
-            self.free.push(index);
-            self.node_mut(parent).children.remove(removed.edge.as_ref());
-            self.memory_bytes = self.memory_bytes.saturating_sub(removed_bytes);
-            index = parent;
+    fn ignore(&mut self, hashes: Vec<BlockHash>, max_bytes: usize) -> Result<usize> {
+        let mut added = 0;
+        for hash in hashes {
+            if self.hashes.contains_key(&hash) || self.ignored_hashes.contains(&hash) {
+                continue;
+            }
+            let next_bytes = self
+                .memory_bytes
+                .saturating_add(ignored_hash_memory_bytes(&hash));
+            if next_bytes > max_bytes {
+                bail!("vLLM KV directory exceeded its configured byte limit");
+            }
+            self.memory_bytes = next_bytes;
+            self.ignored_hashes.insert(hash);
+            added += 1;
         }
-        Some(before.saturating_sub(self.memory_bytes))
+        Ok(added)
+    }
+
+    fn remove(&mut self, hash: &BlockHash) -> Option<RemovedBlock> {
+        if let Some(mut index) = self.hashes.remove(hash) {
+            let before = self.memory_bytes;
+            self.memory_bytes = self.memory_bytes.saturating_sub(hash_memory_bytes(hash));
+            self.node_mut(index).terminals = self.node(index).terminals.saturating_sub(1);
+            while index != 0
+                && self.node(index).terminals == 0
+                && self.node(index).children.is_empty()
+            {
+                let removed = self.nodes[index]
+                    .take()
+                    .expect("active trie index contains a node");
+                let parent = removed.parent.expect("non-root trie node has a parent");
+                let removed_bytes = block_node_memory_bytes(&removed.edge);
+                self.free.push(index);
+                self.node_mut(parent).children.remove(removed.edge.as_ref());
+                self.memory_bytes = self.memory_bytes.saturating_sub(removed_bytes);
+                index = parent;
+            }
+            return Some(RemovedBlock::Tracked(
+                before.saturating_sub(self.memory_bytes),
+            ));
+        }
+        if self.ignored_hashes.remove(hash) {
+            let removed_bytes = ignored_hash_memory_bytes(hash);
+            let before = self.memory_bytes;
+            self.memory_bytes = self.memory_bytes.saturating_sub(removed_bytes);
+            return Some(RemovedBlock::Ignored(
+                before.saturating_sub(self.memory_bytes),
+            ));
+        }
+        None
     }
 
     fn longest_match(&self, token_ids: &[u64]) -> usize {
@@ -464,9 +578,10 @@ impl TokenTrie {
             };
             current = child;
             offset += block_size;
-            if self.node(current).terminals > 0 {
-                matched = self.node(current).depth;
+            if self.node(current).terminals == 0 {
+                break;
             }
+            matched = self.node(current).depth;
         }
         matched
     }
@@ -486,6 +601,14 @@ impl TokenTrie {
 
 fn hash_memory_bytes(hash: &BlockHash) -> usize {
     size_of::<(BlockHash, usize)>()
+        + match hash {
+            BlockHash::Bytes(bytes) => bytes.len(),
+            BlockHash::Integer(_) => 0,
+        }
+}
+
+fn ignored_hash_memory_bytes(hash: &BlockHash) -> usize {
+    size_of::<BlockHash>()
         + match hash {
             BlockHash::Bytes(bytes) => bytes.len(),
             BlockHash::Integer(_) => 0,
@@ -636,6 +759,103 @@ mod tests {
             )
             .unwrap();
         assert_eq!(directory.snapshot("a").blocks, 0);
+        assert!(!directory.snapshot("a").authoritative);
+    }
+
+    #[test]
+    fn removing_an_intermediate_block_breaks_contiguous_prefix_matching() {
+        let directory = ExactCacheDirectory::default();
+        directory.configure_node("a", 10);
+        directory
+            .apply(
+                "a",
+                vec![CacheMutation::Store {
+                    hashes: vec![integer(1), integer(2)],
+                    parent: None,
+                    token_ids: vec![10, 11, 12, 13],
+                    block_size: 2,
+                    group: 0,
+                }],
+            )
+            .unwrap();
+        assert_eq!(directory.matches(&[10, 11, 12, 13]).matched_tokens["a"], 4);
+
+        directory
+            .apply(
+                "a",
+                vec![CacheMutation::Remove {
+                    hashes: vec![integer(1)],
+                    group: 0,
+                }],
+            )
+            .unwrap();
+        assert_eq!(directory.matches(&[10, 11, 12, 13]).matched_tokens["a"], 0);
+    }
+
+    #[test]
+    fn ignored_special_key_blocks_allow_child_text_chunks_without_losing_authority() {
+        let directory = ExactCacheDirectory::default();
+        directory.configure_node("a", 10);
+        directory
+            .apply(
+                "a",
+                vec![
+                    CacheMutation::Store {
+                        hashes: vec![integer(1)],
+                        parent: None,
+                        token_ids: vec![1, 2],
+                        block_size: 2,
+                        group: 0,
+                    },
+                    CacheMutation::Ignore {
+                        hashes: vec![integer(100)],
+                        group: 0,
+                    },
+                    CacheMutation::Store {
+                        hashes: vec![integer(101)],
+                        parent: Some(integer(100)),
+                        token_ids: vec![9, 10],
+                        block_size: 2,
+                        group: 0,
+                    },
+                ],
+            )
+            .unwrap();
+
+        let snapshot = directory.snapshot("a");
+        assert!(snapshot.authoritative);
+        assert_eq!(snapshot.blocks, 1);
+        assert_eq!(directory.matches(&[1, 2]).matched_tokens["a"], 2);
+        assert_eq!(directory.matches(&[9, 10]).matched_tokens["a"], 0);
+
+        let before_remove_bytes = snapshot.bytes;
+        directory
+            .apply(
+                "a",
+                vec![CacheMutation::Remove {
+                    hashes: vec![integer(100), integer(101)],
+                    group: 0,
+                }],
+            )
+            .unwrap();
+        assert!(directory.snapshot("a").bytes < before_remove_bytes);
+        assert!(directory.snapshot("a").authoritative);
+
+        // Truly unknown parent hashes still invalidate authority.
+        assert!(
+            directory
+                .apply(
+                    "a",
+                    vec![CacheMutation::Store {
+                        hashes: vec![integer(200)],
+                        parent: Some(integer(999)),
+                        token_ids: vec![3, 4],
+                        block_size: 2,
+                        group: 0,
+                    }],
+                )
+                .is_err()
+        );
         assert!(!directory.snapshot("a").authoritative);
     }
 }

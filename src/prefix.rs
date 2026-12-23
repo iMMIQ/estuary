@@ -258,6 +258,7 @@ struct RadixTree {
     root: RadixNode,
     tenant_char_count: HashMap<String, usize>,
     epoch: u64,
+    evicted: bool,
 }
 
 impl RadixTree {
@@ -553,59 +554,70 @@ impl PrefixDirectory {
             return;
         }
         let epoch = self.epoch.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
-        // Fast path: look up an existing tree under a shared directory read lock
-        // so inserts for different models/endpoints do not contend globally.
-        let entry = if let Some(existing) = self.trees.read().get(&input.tree_key).cloned() {
-            existing
-        } else {
-            let mut trees = self.trees.write();
-            if let Some(existing) = trees.get(&input.tree_key).cloned() {
+        let mut current = Some(current);
+        let mut updated = false;
+        for _ in 0..2 {
+            // Fast path: look up an existing tree under a shared directory read lock
+            // so inserts for different models/endpoints do not contend globally.
+            let entry = if let Some(existing) = self.trees.read().get(&input.tree_key).cloned() {
                 existing
             } else {
-                if trees.len() >= self.max_trees {
-                    evict_oldest_tree(&mut trees, &self.total_chars);
+                let mut trees = self.trees.write();
+                if let Some(existing) = trees.get(&input.tree_key).cloned() {
+                    existing
+                } else {
+                    if trees.len() >= self.max_trees {
+                        evict_oldest_tree(&mut trees, &self.total_chars);
+                    }
+                    let created = Arc::new(TreeEntry {
+                        tree: RwLock::new(RadixTree::default()),
+                        last_recorded: AtomicU64::new(epoch),
+                        accounted_chars: AtomicUsize::new(0),
+                    });
+                    trees.insert(input.tree_key.clone(), Arc::clone(&created));
+                    created
                 }
-                let created = Arc::new(TreeEntry {
-                    tree: RwLock::new(RadixTree::default()),
-                    last_recorded: AtomicU64::new(epoch),
-                    accounted_chars: AtomicUsize::new(0),
-                });
-                trees.insert(input.tree_key.clone(), Arc::clone(&created));
-                created
-            }
-        };
+            };
 
-        let mut tree = entry.tree.write();
-        if !current() {
+            let mut tree = entry.tree.write();
+            if tree.evicted {
+                continue;
+            }
+            if !current.take().is_none_or(|check| check()) {
+                return;
+            }
+            entry.last_recorded.store(epoch, Ordering::Relaxed);
+            let previous_tenant_chars = tree
+                .tenant_char_count
+                .get(node_id)
+                .copied()
+                .unwrap_or_default();
+            tree.insert(&input.text, node_id, self.max_tree_chars_per_node);
+            let tenant_chars = tree
+                .tenant_char_count
+                .get(node_id)
+                .copied()
+                .unwrap_or_default();
+            if tenant_chars >= previous_tenant_chars {
+                let delta = tenant_chars - previous_tenant_chars;
+                entry.accounted_chars.fetch_add(delta, Ordering::Relaxed);
+                self.total_chars.fetch_add(delta, Ordering::AcqRel);
+            } else {
+                let delta = previous_tenant_chars - tenant_chars;
+                saturating_fetch_sub(&entry.accounted_chars, delta);
+                saturating_fetch_sub(&self.total_chars, delta);
+            }
+            drop(tree);
+            updated = true;
+            break;
+        }
+        if !updated {
             return;
         }
-        entry.last_recorded.store(epoch, Ordering::Relaxed);
-        let previous_tenant_chars = tree
-            .tenant_char_count
-            .get(node_id)
-            .copied()
-            .unwrap_or_default();
-        tree.insert(&input.text, node_id, self.max_tree_chars_per_node);
-        let tenant_chars = tree
-            .tenant_char_count
-            .get(node_id)
-            .copied()
-            .unwrap_or_default();
-        drop(tree);
 
-        if tenant_chars >= previous_tenant_chars {
-            let delta = tenant_chars - previous_tenant_chars;
-            entry.accounted_chars.fetch_add(delta, Ordering::Relaxed);
-            self.total_chars.fetch_add(delta, Ordering::Relaxed);
-        } else {
-            let delta = previous_tenant_chars - tenant_chars;
-            saturating_fetch_sub(&entry.accounted_chars, delta);
-            saturating_fetch_sub(&self.total_chars, delta);
-        }
-
-        if self.total_chars.load(Ordering::Relaxed) > self.max_directory_chars {
+        if self.total_chars.load(Ordering::Acquire) > self.max_directory_chars {
             let mut trees = self.trees.write();
-            while self.total_chars.load(Ordering::Relaxed) > self.max_directory_chars {
+            while self.total_chars.load(Ordering::Acquire) > self.max_directory_chars {
                 if !evict_oldest_tree(&mut trees, &self.total_chars) {
                     break;
                 }
@@ -628,7 +640,6 @@ impl PrefixDirectory {
 
     pub fn clear_node(&self, node_id: &str) {
         let mut trees = self.trees.write();
-        let mut total_chars = 0usize;
         trees.retain(|_, entry| {
             let mut tree = entry.tree.write();
             tree.clear_tenant(node_id);
@@ -636,16 +647,26 @@ impl PrefixDirectory {
                 .tenant_char_count
                 .values()
                 .fold(0_usize, |total, chars| total.saturating_add(*chars));
-            entry.accounted_chars.store(accounted, Ordering::Relaxed);
-            total_chars = total_chars.saturating_add(accounted);
+            let previous = entry.accounted_chars.swap(accounted, Ordering::Relaxed);
+            if previous >= accounted {
+                saturating_fetch_sub(&self.total_chars, previous - accounted);
+            } else {
+                self.total_chars
+                    .fetch_add(accounted - previous, Ordering::AcqRel);
+            }
+            if accounted == 0 {
+                tree.evicted = true;
+            }
             accounted > 0
         });
-        self.total_chars.store(total_chars, Ordering::Relaxed);
     }
 }
 
 fn saturating_fetch_sub(counter: &AtomicUsize, delta: usize) {
-    let _ = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+    if delta == 0 {
+        return;
+    }
+    let _ = counter.try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
         Some(current.saturating_sub(delta))
     });
 }
@@ -662,7 +683,9 @@ fn evict_oldest_tree(
         return false;
     };
     if let Some(removed) = trees.remove(&oldest) {
-        let removed_chars = removed.accounted_chars.load(Ordering::Relaxed);
+        let mut tree = removed.tree.write();
+        tree.evicted = true;
+        let removed_chars = removed.accounted_chars.swap(0, Ordering::Relaxed);
         saturating_fetch_sub(total_chars, removed_chars);
     }
     true
@@ -811,21 +834,27 @@ impl BoundedCanonical {
 
 // Routing keys must remain independent of the client's JSON object insertion
 // order, including when dependencies enable serde_json/preserve_order.
-struct CanonicalValue<'a>(&'a Value);
+pub(crate) struct CanonicalValue<'a>(pub(crate) &'a Value);
+
+pub(crate) struct CanonicalObject<'a>(pub(crate) &'a serde_json::Map<String, Value>);
+
+impl serde::Serialize for CanonicalObject<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut entries = self.0.iter().collect::<Vec<_>>();
+        entries.sort_unstable_by_key(|(left, _)| *left);
+        let mut map = serializer.serialize_map(Some(entries.len()))?;
+        for (key, value) in entries {
+            map.serialize_entry(key, &CanonicalValue(value))?;
+        }
+        map.end()
+    }
+}
 
 impl serde::Serialize for CanonicalValue<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::SerializeMap;
         match self.0 {
-            Value::Object(object) => {
-                let mut entries = object.iter().collect::<Vec<_>>();
-                entries.sort_unstable_by_key(|(left, _)| *left);
-                let mut map = serializer.serialize_map(Some(entries.len()))?;
-                for (key, value) in entries {
-                    map.serialize_entry(key, &CanonicalValue(value))?;
-                }
-                map.end()
-            }
+            Value::Object(object) => CanonicalObject(object).serialize(serializer),
             Value::Array(values) => serializer.collect_seq(values.iter().map(CanonicalValue)),
             value => value.serialize(serializer),
         }
@@ -1299,6 +1328,56 @@ mod tests {
         let first = routing_text("chat/completions", Some("model"), Some(&first), &config);
         let second = routing_text("chat/completions", Some("model"), Some(&second), &config);
         assert_eq!(first.text, second.text);
+    }
+
+    #[test]
+    fn concurrent_records_evictions_and_node_clears_keep_total_chars_exact() {
+        let config = PrefixConfig {
+            max_trees: 3,
+            max_tree_chars_per_node: 48,
+            max_directory_chars: 120,
+            ..PrefixConfig::default()
+        };
+        let directory = Arc::new(PrefixDirectory::new(&config));
+        std::thread::scope(|scope| {
+            for worker in 0..6 {
+                let directory = Arc::clone(&directory);
+                scope.spawn(move || {
+                    for iter in 0..400 {
+                        let node_id = format!("node-{}", (worker + iter) % 4);
+                        let input = PrefixInput {
+                            tree_key: format!("model-{}", (worker + iter / 3) % 6),
+                            text: format!("prefix-{}-{}", iter % 5, "x".repeat((iter % 24) + 1)),
+                            ..PrefixInput::default()
+                        };
+                        directory.record(&node_id, &input);
+                        if iter % 13 == 0 {
+                            directory.clear_node(&format!("node-{}", worker % 4));
+                        }
+                    }
+                });
+            }
+        });
+
+        let trees = directory.trees.read();
+        let mut expected_total = 0usize;
+        for entry in trees.values() {
+            let tree = entry.tree.read();
+            let expected = tree.tenant_char_count.values().sum::<usize>();
+            assert_eq!(entry.accounted_chars.load(Ordering::Relaxed), expected);
+            expected_total += expected;
+        }
+        assert_eq!(
+            directory.total_chars.load(Ordering::Acquire),
+            expected_total
+        );
+        drop(trees);
+
+        for index in 0..4 {
+            directory.clear_node(&format!("node-{index}"));
+        }
+        assert_eq!(directory.total_chars.load(Ordering::Acquire), 0);
+        assert!(directory.trees.read().is_empty());
     }
 }
 

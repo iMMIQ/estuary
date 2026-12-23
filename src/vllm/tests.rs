@@ -1041,3 +1041,189 @@ async fn tokenization_prefix_gate_avoids_the_upstream_request() {
     assert_eq!(calls.load(Ordering::Relaxed), 0);
     server.abort();
 }
+
+#[test]
+fn multimodal_chunked_followup_preserves_exact_kv_authority() {
+    let node = vllm_node("http://127.0.0.1:1");
+    let exact = ExactCacheDirectory::default();
+    exact.configure_node_owned(node.id(), 10, usize::MAX, node.instance_id());
+    let prefix = PrefixDirectory::new(&PrefixConfig::default());
+    let config = VllmKvEventsConfig::default();
+
+    apply_payload(
+        &node,
+        &exact,
+        &prefix,
+        &config,
+        &stored_event_payload(),
+        true,
+    )
+    .unwrap();
+    assert_eq!(exact.snapshot(node.id()).blocks, 1);
+
+    let encode_batch = |event: Value| {
+        let batch = Value::Array(vec![Value::F64(1.0), Value::Array(vec![event])]);
+        let mut encoded = Vec::new();
+        write_value(&mut encoded, &batch).unwrap();
+        encoded
+    };
+    let multimodal_chunk = encode_batch(Value::Map(vec![
+        (Value::from("type"), Value::from("BlockStored")),
+        (
+            Value::from("block_hashes"),
+            Value::Array(vec![Value::from(50)]),
+        ),
+        (Value::from("parent_block_hash"), Value::Nil),
+        (
+            Value::from("token_ids"),
+            Value::Array(vec![Value::from(10), Value::from(11)]),
+        ),
+        (Value::from("block_size"), Value::from(2)),
+        (Value::from("medium"), Value::from("GPU")),
+        (
+            Value::from("extra_keys"),
+            Value::Array(vec![Value::from("img-hash-1")]),
+        ),
+        (Value::from("group_idx"), Value::from(0)),
+    ]));
+    let text_followup = encode_batch(Value::Map(vec![
+        (Value::from("type"), Value::from("BlockStored")),
+        (
+            Value::from("block_hashes"),
+            Value::Array(vec![Value::from(51)]),
+        ),
+        (Value::from("parent_block_hash"), Value::from(50)),
+        (
+            Value::from("token_ids"),
+            Value::Array(vec![Value::from(12), Value::from(13)]),
+        ),
+        (Value::from("block_size"), Value::from(2)),
+        (Value::from("medium"), Value::from("GPU")),
+        (Value::from("extra_keys"), Value::Array(vec![Value::Nil])),
+        (Value::from("group_idx"), Value::from(0)),
+    ]));
+
+    apply_payload(&node, &exact, &prefix, &config, &multimodal_chunk, true).unwrap();
+    apply_payload(&node, &exact, &prefix, &config, &text_followup, true).unwrap();
+
+    let snapshot = exact.snapshot(node.id());
+    assert!(snapshot.authoritative);
+    assert_eq!(snapshot.blocks, 1);
+    assert_eq!(exact.matches(&[1, 2]).matched_tokens[node.id()], 2);
+}
+
+#[test]
+fn tokenization_key_is_independent_of_json_key_order() {
+    let first: JsonValue = serde_json::from_str(
+        r#"{"model":"upstream","messages":[{"role":"user","content":{"b":2,"a":1}}]}"#,
+    )
+    .unwrap();
+    let second: JsonValue = serde_json::from_str(
+        r#"{"messages":[{"content":{"a":1,"b":2},"role":"user"}],"model":"upstream"}"#,
+    )
+    .unwrap();
+    let first_key = tokenization_key(
+        "/v1/chat/completions/render",
+        "public",
+        0,
+        first.as_object().unwrap(),
+    );
+    let second_key = tokenization_key(
+        "/v1/chat/completions/render",
+        "public",
+        0,
+        second.as_object().unwrap(),
+    );
+    assert_eq!(first_key, second_key);
+}
+
+#[tokio::test]
+async fn monitor_notifies_waiters_when_waiting_block_clears_after_staleness_window() {
+    let scrapes = Arc::new(AtomicUsize::new(0));
+    let router = Router::new()
+        .route(
+            "/version",
+            get(|| async { json!({"version": "0.25.0"}).to_string() }),
+        )
+        .route(
+            "/metrics",
+            get({
+                let scrapes = Arc::clone(&scrapes);
+                move || {
+                    let scrapes = Arc::clone(&scrapes);
+                    async move {
+                        let count = scrapes.fetch_add(1, Ordering::Relaxed);
+                        if count == 0 {
+                            (
+                                StatusCode::OK,
+                                "vllm:num_requests_running 1\nvllm:num_requests_waiting 2\n",
+                            )
+                        } else {
+                            (
+                                StatusCode::OK,
+                                "vllm:num_requests_running 1\nvllm:num_requests_waiting 0\n",
+                            )
+                        }
+                    }
+                }
+            }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+
+    let node = Node::from_config(&NodeConfig {
+        id: "vllm-tight-stale".to_owned(),
+        base_url: format!("http://{address}/v1"),
+        models: HashMap::from([("model".to_owned(), "model".to_owned())]),
+        max_concurrency: 4,
+        provider: ProviderConfig {
+            kind: ProviderKind::Vllm,
+            monitor_interval_ms: 100,
+            telemetry_stale_ms: 100,
+            waiting_threshold: 2,
+            ..ProviderConfig::default()
+        },
+        ..NodeConfig::default()
+    })
+    .unwrap();
+    node.record_vllm_ready("0.25.0".to_owned());
+
+    let exact_cache = Arc::new(ExactCacheDirectory::default());
+    let prefix = Arc::new(PrefixDirectory::new(&PrefixConfig::default()));
+    let notify = Arc::new(tokio::sync::Notify::new());
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let monitor = tokio::spawn(run_node_monitor(
+        test_client(),
+        Arc::clone(&node),
+        exact_cache,
+        prefix,
+        Arc::clone(&notify),
+        shutdown_rx,
+    ));
+
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while scrapes.load(Ordering::Relaxed) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("first scrape should record blocked waiting state");
+
+    let unblocked = notify.notified();
+    tokio::pin!(unblocked);
+    unblocked.as_mut().enable();
+    if scrapes.load(Ordering::Relaxed) < 2 {
+        tokio::time::timeout(Duration::from_secs(1), unblocked)
+            .await
+            .expect(
+                "clearing waiting watermark across a tight staleness boundary must wake waiters",
+            );
+    }
+
+    let _ = shutdown_tx.send(true);
+    let _ = monitor.await;
+    server.abort();
+}

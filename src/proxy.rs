@@ -263,12 +263,16 @@ async fn proxy_inner(
             .get("stream")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-    let mut prefix_input = routing_text(
-        &endpoint,
-        Some(&public_model),
-        Some(&parsed),
-        &state.settings.routing.prefix,
-    );
+    let mut prefix_input = if count_tokens {
+        PrefixInput::default()
+    } else {
+        routing_text(
+            &endpoint,
+            Some(&public_model),
+            Some(&parsed),
+            &state.settings.routing.prefix,
+        )
+    };
     if !count_tokens {
         let allow_remote = state
             .scheduler
