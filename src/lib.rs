@@ -25,6 +25,8 @@ pub mod vllm;
 pub use config::Settings;
 pub use estuary_version::VERSION;
 pub use server::Gateway;
+#[cfg(feature = "sim-clock")]
+pub use time::sim_clock;
 
 /// Ensures the `ring` crypto provider is installed for `rustls` before
 /// constructing any `reqwest::Client`. Safe to call repeatedly.

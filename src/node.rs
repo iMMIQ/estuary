@@ -5,7 +5,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use anyhow::{Context, Result, bail};
@@ -22,7 +22,7 @@ use url::Url;
 use crate::config::{
     CircuitBreakerConfig, HealthConfig, NodeConfig, ProviderConfig, ProviderKind, RoutingConfig,
 };
-use crate::time::unix_millis;
+use crate::time::{Instant, unix_millis};
 
 const EWMA_ALPHA: f64 = 0.20;
 mod capacity;
@@ -1164,7 +1164,7 @@ impl NodeLease {
         };
     }
 
-    pub(crate) fn record_first_token(&self, latency: Duration) {
+    pub fn record_first_token(&self, latency: Duration) {
         {
             let mut own = self.workload.lock();
             let mut total = self.node.capacity.workload.lock();
@@ -1185,7 +1185,7 @@ impl NodeLease {
         stats.ttft_updated_at = Some(Instant::now());
     }
 
-    pub(crate) fn record_output_tokens(&self, tokens: usize) {
+    pub fn record_output_tokens(&self, tokens: usize) {
         let stale_after = self.node.stats_stale_after();
         let mut stats = self.node.engine.stats.lock();
         let per_generation = tokens.div_ceil(self.generations.load(Ordering::Relaxed)) as f64;

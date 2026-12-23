@@ -246,7 +246,7 @@ impl Scheduler {
             let timed_wakeup = async {
                 if let Some(deadline) = next_wakeup {
                     let remaining = deadline
-                        .saturating_duration_since(std::time::Instant::now())
+                        .saturating_duration_since(crate::time::Instant::now())
                         .max(Duration::from_millis(1));
                     tokio::time::sleep(remaining).await;
                 } else {
@@ -308,7 +308,7 @@ impl Scheduler {
         &self,
         model: Option<&str>,
         excluded: &HashSet<String>,
-    ) -> Option<std::time::Instant> {
+    ) -> Option<crate::time::Instant> {
         self.nodes
             .read()
             .iter()

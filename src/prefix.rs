@@ -5,13 +5,12 @@ use std::{
         Arc,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
-    time::Instant,
 };
 
 use parking_lot::RwLock;
 use serde_json::Value;
 
-use crate::config::PrefixConfig;
+use crate::{config::PrefixConfig, time::Instant};
 
 const MAX_TREE_KEY_BYTES: usize = 1_024;
 

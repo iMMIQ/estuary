@@ -2,6 +2,7 @@
 members = [
     ".",
     "crates/estuary-assets",
+    "crates/estuary-bench",
     "crates/estuary-contract",
     "crates/estuary-version",
 ]
@@ -78,6 +79,7 @@ zeromq = { version = "0.7.0", default-features = false, features = ["tcp-transpo
 [features]
 default = ["bundled-sqlite"]
 bundled-sqlite = ["rusqlite/bundled"]
+sim-clock = []
 
 [profile.dev]
 debug = "line-tables-only"

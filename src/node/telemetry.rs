@@ -1,11 +1,14 @@
 use std::{
     collections::{HashMap, VecDeque},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 pub use estuary_contract::node::EngineTelemetry;
 
-use crate::observability::{Rate, smooth};
+use crate::{
+    observability::{Rate, smooth},
+    time::Instant,
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(usize)]

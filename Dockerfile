@@ -33,6 +33,7 @@ ARG CARGO_REGISTRY
 COPY Cargo.toml Cargo.lock ./
 COPY .cargo/config.toml ./.cargo/config.toml
 COPY crates/estuary-assets/Cargo.toml ./crates/estuary-assets/Cargo.toml
+COPY crates/estuary-bench/Cargo.toml ./crates/estuary-bench/Cargo.toml
 COPY crates/estuary-contract/Cargo.toml ./crates/estuary-contract/Cargo.toml
 COPY crates/estuary-version/Cargo.toml ./crates/estuary-version/Cargo.toml
 COPY vendor/ ./vendor/
@@ -45,16 +46,18 @@ RUN sed -i '/^\[source\./,$d' .cargo/config.toml \
 RUN --mount=type=cache,id=estuary-cargo-registry,target=/usr/local/cargo/registry \
     --mount=type=cache,id=estuary-cargo-git,target=/usr/local/cargo/git \
     --mount=type=cache,id=estuary-cargo-target-${TARGETARCH},target=/build/target \
-    mkdir -p src benches crates/estuary-assets/src crates/estuary-contract/src crates/estuary-contract/examples crates/estuary-version/src \
+    mkdir -p src benches crates/estuary-assets/src crates/estuary-bench/src crates/estuary-contract/src crates/estuary-contract/examples crates/estuary-version/src \
     && printf 'fn main() {}\n' > src/main.rs \
     && printf '' > src/lib.rs \
     && printf 'fn main() {}\n' > benches/performance.rs \
     && printf '' > crates/estuary-assets/src/lib.rs \
+    && printf '' > crates/estuary-bench/src/lib.rs \
+    && printf 'fn main() {}\n' > crates/estuary-bench/src/main.rs \
     && printf '' > crates/estuary-contract/src/lib.rs \
     && printf 'fn main() {}\n' > crates/estuary-contract/examples/config_contract.rs \
     && printf '' > crates/estuary-version/src/lib.rs \
     && cargo build --locked --release --bin estuary \
-    && rm -rf src benches crates/estuary-assets/src crates/estuary-contract/src crates/estuary-contract/examples crates/estuary-version/src \
+    && rm -rf src benches crates/estuary-assets/src crates/estuary-bench/src crates/estuary-contract/src crates/estuary-contract/examples crates/estuary-version/src \
         /build/target/release/.fingerprint/estuary* \
         /build/target/release/deps/libestuary* \
         /build/target/release/deps/estuary* \
