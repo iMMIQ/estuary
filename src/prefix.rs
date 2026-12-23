@@ -645,7 +645,7 @@ impl PrefixDirectory {
 }
 
 fn saturating_fetch_sub(counter: &AtomicUsize, delta: usize) {
-    let _ = counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+    let _ = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
         Some(current.saturating_sub(delta))
     });
 }

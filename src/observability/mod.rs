@@ -415,9 +415,7 @@ impl Observability {
             nodes,
             models,
             selected: selected.map(|series| series.snapshot(kind, id, now, seconds)),
-            history: selected
-                .map(|series| series.history.iter().cloned().collect())
-                .unwrap_or_default(),
+            history: selected.map_or_default(|series| series.history.iter().cloned().collect()),
         }
     }
     pub(crate) fn for_each_scope(&self, mut visit: impl FnMut(&str, &str, Counts)) {

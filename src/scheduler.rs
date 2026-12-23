@@ -342,11 +342,8 @@ impl Scheduler {
             let request_stats =
                 node.score_stats(Duration::from_millis(self.config.request_stats_stale_ms));
             let normalized_latency = request_stats
-                .map(|(latency_ms, _)| latency_ms / self.config.target_latency_ms)
-                .unwrap_or_default();
-            let error_ewma = request_stats
-                .map(|(_, error_ewma)| error_ewma)
-                .unwrap_or_default();
+                .map_or_default(|(latency_ms, _)| latency_ms / self.config.target_latency_ms);
+            let error_ewma = request_stats.map_or_default(|(_, error_ewma)| error_ewma);
             let health_penalty = match health {
                 HealthState::Healthy => 0.0,
                 HealthState::Degraded => 0.35,

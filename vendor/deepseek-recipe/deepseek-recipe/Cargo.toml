@@ -13,14 +13,16 @@ base64 = "0.23.1"
 data-url = "0.3.2"
 deepseek-recipe-core = { version = "0.2.0", path = "../deepseek-recipe-core" }
 deepseek-recipe-macros = { version = "0.2.0", path = "../deepseek-recipe-macros" }
-indexmap = { version = "2.14.1", features = ["serde"] }
-itertools = "0.15.0"
-jsonschema = { version = "0.60.2", default-features = false }
-rand = "0.10.3"
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = { version = "1.0.154", features = ["preserve_order"] }
+indexmap = { version = "2.15.0", features = ["serde"] }
+itertools = "0.16.0"
+jsonschema = { version = "0.67.0", default-features = false }
+rand = "0.10.5"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
 strum_macros = "0.28.0"
-xxhash-rust = { version = "0.8.15", features = ["xxh3"] }
+xxhash-rust = { version = "0.8.21", features = ["xxh3"] }
 
 [dev-dependencies]
-tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread"] }
+tokio = { version = "1.55.0", features = ["macros", "rt-multi-thread"] }
+
+[lints]

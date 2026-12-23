@@ -634,7 +634,7 @@ mod tests {
             let rev_before_delete = store.revision().unwrap();
             assert!(store.delete_ip_limit(ip).unwrap());
             assert!(store.revision().unwrap() > rev_before_delete);
-            assert!(store.list_ip_limits().unwrap().is_empty());
+            assert_eq!(store.list_ip_limits().unwrap(), []);
         }
     }
 }

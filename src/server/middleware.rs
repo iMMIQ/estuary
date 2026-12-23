@@ -284,8 +284,7 @@ pub(super) async fn authorize_and_rate_limit_public(
     let request_id = request
         .extensions()
         .get::<RequestId>()
-        .map(|id| id.0.clone())
-        .unwrap_or_default();
+        .map_or_default(|id| id.0.clone());
 
     let candidate = extract_public_api_key(&request);
     if !keys.is_empty() {
@@ -437,8 +436,7 @@ pub(super) async fn observe_request(
     let request_id = request
         .extensions()
         .get::<RequestId>()
-        .map(|id| id.0.clone())
-        .unwrap_or_default();
+        .map_or_default(|id| id.0.clone());
 
     let session_log = (method == Method::POST && path.starts_with("/v1/"))
         .then(|| {

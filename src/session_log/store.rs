@@ -184,7 +184,7 @@ pub(super) fn maintain(connection: &mut Connection, config: &SessionLogConfig) -
 }
 
 fn reader(path: &Path) -> Result<Connection> {
-    let connection = Connection::open_with_flags(
+    let mut connection = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;

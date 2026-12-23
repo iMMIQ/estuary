@@ -1,7 +1,7 @@
-ARG NODE_IMAGE=node:26.12.1-alpine3.24
-ARG BUN_IMAGE=oven/bun:1.4.4-alpine
-ARG RUST_IMAGE=rust:1.98.1-alpine3.22
-ARG ALPINE_IMAGE=alpine:3.21
+ARG NODE_IMAGE=node:26.15.1-alpine3.25
+ARG BUN_IMAGE=oven/bun:1.5.0-alpine
+ARG RUST_IMAGE=rust:1.100.1-alpine3.25
+ARG ALPINE_IMAGE=alpine:3.25
 
 FROM ${BUN_IMAGE} AS bun-runtime
 

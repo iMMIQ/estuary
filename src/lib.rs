@@ -31,6 +31,10 @@ pub use server::Gateway;
 pub fn ensure_crypto_provider() {
     static INIT: std::sync::Once = std::sync::Once::new();
     INIT.call_once(|| {
+        #[expect(
+            deprecated,
+            reason = "estuary intentionally uses ring to avoid aws-lc-sys build dependencies"
+        )]
         let _ = rustls::crypto::ring::default_provider().install_default();
     });
 }

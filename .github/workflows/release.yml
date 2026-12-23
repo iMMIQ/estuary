@@ -68,7 +68,7 @@ jobs:
           path: web/dist
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: "1.98.1"
+          toolchain: "1.100.1"
       - name: Resolve Rust toolchain
         id: rust
         shell: bash
@@ -87,7 +87,7 @@ jobs:
       - uses: mlugg/setup-zig@v2.2.1
       - uses: taiki-e/install-action@v2.90.1
         with:
-          tool: cargo-zigbuild@0.24.1
+          tool: cargo-zigbuild@0.25.1
       - uses: Swatinem/rust-cache@v2.9.3
         with:
           shared-key: release-${{ matrix.target }}

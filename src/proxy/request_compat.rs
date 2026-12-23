@@ -28,8 +28,7 @@ pub(super) fn normalize_context_management(body: &mut Value) -> Result<bool, Gat
             })
         })
         .transpose()?
-        .map(Vec::as_slice)
-        .unwrap_or_default();
+        .map_or_default(Vec::as_slice);
     let all_noop = edits.iter().all(|edit| {
         let Some(edit) = edit.as_object() else {
             return false;

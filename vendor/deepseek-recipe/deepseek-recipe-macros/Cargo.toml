@@ -12,6 +12,8 @@ documentation = "https://docs.rs/deepseek-recipe-macros"
 proc-macro = true
 
 [dependencies]
-proc-macro2 = "1.0.106"
-quote = "1.0.45"
-syn = { version = "2.0.117", features = ["full", "extra-traits"] }
+proc-macro2 = "1.0.107"
+quote = "1.0.47"
+syn = { version = "2.0.119", features = ["full", "extra-traits"] }
+
+[lints]

@@ -28,7 +28,7 @@ jobs:
         run: sed -i '/^\[source\./,$d' ../.cargo/config.toml
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: "1.98.1"
+          toolchain: "1.100.1"
       - uses: Swatinem/rust-cache@v2.9.3
         with:
           shared-key: estuary-contract
@@ -37,7 +37,7 @@ jobs:
           node-version-file: .node-version
       - uses: oven-sh/setup-bun@v2.2.0
         with:
-          bun-version: "1.4.4"
+          bun-version: "1.5.0"
       - name: Cache Bun packages
         uses: actions/cache@v6.1.0
         with:
@@ -72,7 +72,7 @@ jobs:
           node-version-file: .node-version
       - uses: oven-sh/setup-bun@v2.2.0
         with:
-          bun-version: "1.4.4"
+          bun-version: "1.5.0"
       - name: Cache Bun packages
         uses: actions/cache@v6.1.0
         with:
@@ -100,7 +100,7 @@ jobs:
       - run: bun run test:e2e
 
   rust:
-    name: Rust (1.98.1)
+    name: Rust (1.100.1)
     needs: web
     runs-on: ubuntu-latest
     steps:
@@ -117,14 +117,14 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y lld
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: "1.98.1"
+          toolchain: "1.100.1"
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2.9.3
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
       - uses: taiki-e/install-action@v2.90.1
         with:
-          tool: cargo-machete@0.9.2
+          tool: cargo-machete@0.10.1
       - run: cargo machete
       - run: cargo test --locked --workspace --lib --bins --tests
       - run: cargo test --locked --test integration load_balance_stress -- --ignored
@@ -141,7 +141,7 @@ jobs:
         run: |
           python3 -m venv "$RUNNER_TEMP/quality-tools"
           "$RUNNER_TEMP/quality-tools/bin/python" -m pip install \
-            ruff==0.17.3 shellcheck-py==0.11.0.1 shfmt-py==4.2.0 actionlint-py==1.7.12.25
+            ruff==0.17.8 shellcheck-py==0.12.0.1 shfmt-py==4.3.0 actionlint-py==1.7.12.25
           echo "$RUNNER_TEMP/quality-tools/bin" >> "$GITHUB_PATH"
       - run: ruff check tests
       - run: ruff format --check tests
