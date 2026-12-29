@@ -269,6 +269,37 @@ async fn admin_assets_serve_precompressed_bytes_with_matching_content_type_and_c
     );
 }
 
+#[tokio::test]
+async fn admin_asset_falls_back_only_for_spa_routes_including_dotted_node_ids() {
+    for route in [
+        "upstreams",
+        "upstreams/new",
+        "upstreams/vllm-0.internal",
+        "upstreams/10.0.0.12/edit",
+        "logs",
+        "logs/01950000-0000-7000-8000-000000000000",
+    ] {
+        let response = admin_asset(axum::extract::Path(route.to_owned()), HeaderMap::new()).await;
+        assert_eq!(response.status(), StatusCode::OK, "route {route}");
+        assert_eq!(
+            response.headers()[CONTENT_TYPE],
+            "text/html; charset=utf-8",
+            "route {route}"
+        );
+        assert_eq!(response.headers()[CACHE_CONTROL], "no-store");
+    }
+
+    for missing in [
+        "api/nonexistent",
+        "assets/does-not-exist.js",
+        "unknown-section",
+        "favicon.ico",
+    ] {
+        let response = admin_asset(axum::extract::Path(missing.to_owned()), HeaderMap::new()).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "path {missing}");
+    }
+}
+
 #[test]
 fn metric_paths_have_bounded_cardinality() {
     assert_eq!(metric_endpoint("/v1/chat/completions"), "chat_completions");

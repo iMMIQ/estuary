@@ -26,6 +26,7 @@ Run the same checks enforced by [.github/workflows/checks.yml](.github/workflows
 # Web checks & build
 cd web
 bun install --frozen-lockfile
+bun audit --registry=https://registry.npmjs.org
 bun run check
 bun run deadcode
 bun run typecheck
@@ -37,6 +38,8 @@ cd ..
 # Rust checks & tests
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+cargo machete
+cargo audit
 cargo test --locked --workspace --lib --bins --tests
 cargo test --locked --test integration load_balance_stress -- --ignored
 RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps --document-private-items
@@ -135,9 +138,13 @@ ESTUARY_RUN_BENCHMARK=1 ESTUARY_BENCH_REQUESTS=100 cargo bench --bench performan
 ESTUARY_RUN_BENCHMARK=1 ESTUARY_BENCH_MICRO_ONLY=1 ESTUARY_BENCH_REQUESTS=1000 cargo bench --bench performance
 ```
 
-Additional storage/query benchmarks:
+Additional load-balancing simulation and storage/query benchmarks:
 
 ```bash
+# Discrete-event load-balancing simulator (8 built-in scenarios, policy ablations, Mooncake/session_log replay)
+cargo run --release -p estuary-bench -- --help
+cargo run --release -p estuary-bench -- --scale 0.5
+
 # Session-log list query plan & timing comparison (in-memory SQLite)
 python3 benches/session_list.py
 
@@ -154,7 +161,7 @@ Run before/after comparisons on the same idle host, Rust toolchain, and release 
 Before tagging `vX.Y.Z`, update all three version locations in one commit:
 
 1. `[workspace.package] version` in [Cargo.toml](Cargo.toml)
-2. The `estuary` entry in `Cargo.lock`
+2. All workspace crate entries (`estuary`, `estuary-assets`, `estuary-bench`, `estuary-contract`, `estuary-version`) in `Cargo.lock` (refresh with `cargo update --workspace`)
 3. `"version"` in [web/package.json](web/package.json)
 
 [.github/workflows/release.yml](.github/workflows/release.yml) verifies that the Git tag matches both `Cargo.toml` and `web/package.json`, runs the full check suite, cross-compiles static `amd64`/`arm64` musl binaries with `cargo-zigbuild`, and publishes `.tar.gz` + `.sha256` release artifacts.

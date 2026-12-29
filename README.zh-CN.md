@@ -10,7 +10,8 @@ Estuary 是一个面向 OpenAI 兼容模型服务的自托管 Rust 推理网关�
 ## 核心特性
 
 - **统一客户端协议**：提供 OpenAI Chat Completions、Responses、Completions、Embeddings、Models 与 Anthropic Messages（含 `count_tokens`），所有生成类协议统一适配到上游 Chat Completions 后端。
-- **负载与前缀感知调度**：支持每节点硬并发上限、负载/Prefill/Decode/延迟/错误加权评分、面向任意服务的近似基数树前缀亲和，以及面向 vLLM 0.25+ 的精确 KV-Block 路由。
+- **负载与前缀感知调度**：基于物理建模的 SLO 感知 KV 调度器（PSKS v2），结合每节点硬并发上限、在线 Prefill/TPOT 估算、KV 显存抢占屏障、有界缓存感知排队、面向任意服务的近似基数树前缀亲和，以及面向 vLLM 0.25+ 的精确 KV-Block 路由。
+- **原生推理引擎遥测**：除通用 `openai` 兼容后端外，内置 `vllm`（0.25+ 与可选 ZMQ 精确 KV 事件）与 `orinfer` 一等提供方支持。
 - **实时控制面**：基于 SQLite 的节点配置存储，支持不中断在途请求的节点热更新、乐观锁版本控制、主动健康探测、熔断器与有界重试。
 - **内建安全控制**：可选公开端静态 API Key 鉴权、按 Key/IP 的 RPM 限流、持久化的单 IP 连接数限制、管理端 Token 认证，以及基于 BLAKE3 认证加密的落盘上游凭证保护。
 - **观测与可选会话日志**：内置实时观测面板（平滑速率、滑动窗口分位数与历史曲线）、标准 OpenMetrics `/metrics` 导出，以及基于独立 SQLite 数据库的内容去重会话日志。
@@ -53,7 +54,7 @@ cargo run --release -- \
 - 唯一节点 ID；
 - OpenAI 兼容的绝对 `base_url`（通常以 `/v1` 结尾）；
 - 至少一条公开模型到上游模型的映射（映射值填 `*` 表示透传原模型名）；
-- 正整数 `max_concurrency` 并发上限与提供方类型（`openai` 或 `vllm`）。
+- 正整数 `max_concurrency` 并发上限与提供方类型（`openai`、`vllm` 或 `orinfer`）。
 
 空数据库可以正常启动，但在至少有一个节点可路由之前，`/health/ready` 会返回 `503`。
 
@@ -83,6 +84,7 @@ Claude Code、Codex、OpenCode 的接入配置与完整协议边界请参阅 [AP
 | [Configuration & Security](docs/configuration.md) | 进程参数与环境变量、节点配置模型、无中断热更新、鉴权、限流与凭证加密。 |
 | [API & Clients](docs/api.md) | 公开推理路由、协议转换边界、Claude Code / Codex / OpenCode 接入及完整管理端 API。 |
 | [vLLM Provider](docs/vllm.md) | vLLM 0.25+ 版本门禁、指标遥测、共享分词缓存、ZMQ KV 事件与精确路由。 |
+| [Orinfer Provider](docs/orinfer.md) | Orinfer 就绪与重启检测、`orinfer_*` 指标遥测、严格 Schema 兼容与请求级引擎耗时。 |
 | [Observability & Metrics](docs/observability.md) | 仪表盘平滑速率与直方图定义、`/admin/api/observability` 与全部 `/metrics` 指标参考。 |
 | [Session Logging](docs/session-logging.md) | 独立 SQLite 请求/会话日志、内容去重存储、脱敏边界、保留清理与查询限制。 |
 | [Architecture](docs/architecture.md) | 请求与背压链路、调度评分公式、前缀/KV 目录、热更新与系统边界。 |

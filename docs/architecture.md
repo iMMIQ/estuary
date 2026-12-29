@@ -1,6 +1,6 @@
 # Architecture
 
-[Documentation Index](README.md) | [Configuration & Security](configuration.md) | [vLLM Provider](vllm.md)
+[Documentation Index](README.md) | [Configuration & Security](configuration.md) | [vLLM Provider](vllm.md) | [Orinfer Provider](orinfer.md)
 
 Estuary runs a public inference data plane and a private management control plane in one process. Both share an in-memory `Scheduler`; SQLite (`node_configs`, `ip_limits`, `control_state`) is the sole durable store for configuration.
 
@@ -13,7 +13,7 @@ flowchart LR
     Bridge --> Scheduler["Scheduler"]
     Health["Health & Circuit State"] --> Scheduler
     Prefix["Sharded Prefix Directory"] --> Scheduler
-    VLLM["vLLM Metrics, Tokenize & KV Events"] --> Scheduler
+    VLLM["Provider Telemetry, Tokenize & KV Events"] --> Scheduler
     Scheduler --> Lease["Node Lease"]
     Lease --> Upstream["Upstream Model Server"]
     Upstream --> Delivery["Bounded Buffer or Cap-1 Stream Pump"]
@@ -33,44 +33,30 @@ flowchart LR
 4. **Ingress admission**: Before reading the body of any `POST /v1/*`, Estuary acquires one request slot (`queue_max_requests`) and KiB-rounded byte permits (`queue_max_bytes`), reserving `Content-Length` (or `max_request_body_bytes` for chunked uploads). Exhaustion waits and applies transport backpressure instead of spawning unbounded work.
 5. **Body read & budget shrink**: The request body is read under idle, total, and size limits, after which `adjust_bytes` immediately returns any over-reserved ingress byte permits.
 6. **Compatibility & protocol bridge**: Estuary rejects unsupported stateful/lossy inputs, strips Claude Code billing blocks and no-op context edits, replaces images on `multimodal: false` models, and converts `/v1/messages*` and `/v1/responses` once into upstream `/v1/chat/completions` JSON.
-7. **Prefix & exact tokenization**: Extracts canonical routing material and token workload estimates. For vLLM pools with authoritative exact KV directories and an approximate prefix match above `cache_threshold`, queries the shared tokenization LRU cache (with singleflight coalescing) via `control_client` (separate from the inference HTTP pool).
-8. **Scheduling & FIFO lease acquisition**: Ranks eligible nodes and atomically acquires a node concurrency permit. When all eligible nodes are busy, the request registers cancel-safe acquisition futures across eligible nodes; Tokio FIFO semaphores prevent new arrivals from starving older waiters. Independent model pools share no global head-of-line lock, and registry/health/provider/circuit changes wake waiters.
-9. **In-place dispatch & early byte release**: Patches only top-level `model` (and `return_mm_kwargs`/`stream` for `count_tokens`) in place without deep-cloning large prompt JSON, scrubs inbound credentials/hop-by-hop headers, injects node credentials, and forwards with redirects disabled. Once forwarded/headers received, `release_bytes` returns the ingress byte reservation (response buffering is bounded independently).
-10. **Delivery & cleanup**: Non-streaming successes buffer within per-response and global response-buffer budgets (`ResponseBufferBudget`); streaming responses flow through a capacity-one `mpsc` pump owning the node lease until EOF, error, client cancel, or upstream/downstream timeout. Successful responses record approximate prefix ownership before releasing the lease.
+7. **Prefix & exact tokenization**: Extracts canonical routing material and token workload estimates. For vLLM pools with authoritative exact KV directories and an approximate prefix match above `cache_threshold`, queries the shared tokenization LRU cache (`Arc<[u64]>` with zero-clone keys and singleflight coalescing) via `control_client` (separate from the inference HTTP pool), preferring healthy nodes with per-node error cooldowns.
+8. **Scheduling & cache-aware bounded queueing**: Ranks eligible nodes via PSKS v2 and atomically acquires a node concurrency permit. When all eligible nodes are busy, the request registers with `WaiterDispatcher`, which selects among a bounded window of oldest eligible waiters on each permit release: warm cache hits can overtake cold waiters up to a strict skip cap so cache locality improves without starving cold requests. Independent model pools share no global head-of-line lock, and registry/health/provider/circuit changes wake waiters.
+9. **Fast-path dispatch & early byte release**: For simple model aliasing, splices only the top-level `"model"` bytes directly in raw JSON without re-serializing large prompts; otherwise patches only top-level fields in place (`model`, `return_mm_kwargs`/`stream`/`stream_options` for `count_tokens`, and strict-schema Orinfer hints) and restores them afterwards for retries. Scrubs inbound credentials/hop-by-hop headers, injects node credentials, and forwards with redirects disabled and `TCP_NODELAY`/keepalive enabled. Once headers arrive, `release_bytes` returns the ingress byte reservation.
+10. **Delivery & cleanup**: Non-streaming successes reserve exact or incrementally sized response-buffer budgets (`ResponseBufferBudget`); streaming responses flow through a capacity-one `mpsc` pump with pinned timers and zero-allocation observation owning the node lease until EOF, error, client cancel, or upstream/downstream timeout. Successful responses record approximate prefix ownership before releasing the lease.
 
 ---
 
-## Scheduling Model
+## Scheduling Model (PSKS v2)
 
-Each node's `max_concurrency` is a hard per-process cap. Eligible nodes (matching model, not draining, routable health/provider/circuit state, not excluded by retries, and fresh vLLM `waiting < waiting_threshold`) are scored; **lower scores win**:
+Each node's `max_concurrency` is a hard per-process cap. Eligible nodes (matching model, not draining, routable health/provider/circuit state, not excluded by retries, and fresh `vllm`/`orinfer` `waiting < waiting_threshold`) are evaluated from a unified lock-minimal snapshot; **lower scores win**.
 
-```text
-observed_load = max(local_active, fresh_vllm_running + fresh_vllm_waiting)
-load          = ((observed_load + 1) / max_concurrency) / weight
+When `ESTUARY_ADAPTIVE_PHYSICS=true` (default), Estuary uses the **Physics-Grounded, SLO-Aware KV Scheduler (PSKS v2)**:
 
-prefill       = (pending_prefill_tokens + incoming_uncached_tokens) / prefill_token_scale / weight
-decode        = (pending_decode_tokens  + incoming_output_tokens)   / decode_token_scale  / weight
-latency       = recent_latency_ms / target_latency_ms
-error         = error_ewma + health_penalty
+- **Unified load & workload**: Combines normalized concurrency (`max(local_active, upstream_running + upstream_waiting)`), pending + incoming uncached prefill tokens, and pending + estimated decode tokens scaled by node `weight`.
+- **Online latency & TPOT SLO physics**: Tracks per-node prefill ms/token and TPOT EWMA (using optimistic UCB exploration priors on stale idle nodes), applies an avoidable TPOT SLO hinge against `ESTUARY_TARGET_TPOT_MS`, adds a TPOT spread penalty, and detects fleet-median stragglers to divert traffic rapidly from degraded/overloaded nodes without perturbing healthy homogeneous fleets.
+- **KV-memory barrier & eviction protection**: Applies a smooth preemption barrier and convex active-KV pressure term (`ESTUARY_KV_PRESSURE_WEIGHT`), a surge-compensated pre-watermark waiting ramp, and high-water eviction risk (`ESTUARY_EVICTION_WEIGHT`) for large uncached prefills.
+- **Cache affinity, straggler suppression & hot-prefix expansion**:
+  - Authoritative exact vLLM token matches (including `0`) override approximate character history and receive full credit even below `cache_threshold`.
+  - Approximate matches above `cache_threshold` receive up to `50%` credit, halving every `prefix.approximate_half_life_ms`, and decay continuously under load imbalance (`balance_abs_threshold`, `balance_rel_threshold`).
+  - Unhealthy, degraded, high-error, 429-overloaded, or straggling nodes have cache affinity suppressed so stale warm prefixes cannot trap traffic on failing workers.
+  - Hot prefixes exceeding single-node capacity expand smoothly across a bounded HRW replica set, while short-TTL in-flight cold-start shadow tracking avoids redundant parallel prefills of the same new prefix.
+- **Workload accounting & tie-breaking**: Each lease tracks assigned prefill and estimated output work; the first observed generation event clears pending prefill while keeping concurrency and decode reservations until completion. Ties within equal-score candidate subsets rotate round-robin via an atomic tie-breaker.
 
-score = load_weight    * load
-      + prefill_weight * prefill
-      + decode_weight  * decode
-      + latency_weight * latency
-      + error_weight   * error
-```
-
-- **Latency & health penalties**: Fresh observed TTFT EWMA is preferred over response-header latency; stale or absent samples contribute `0`. Health penalties are `0.0` (`healthy`), `0.15` (`starting`, when `route_while_starting=true`), and `0.35` (`degraded`). Ties rotate round-robin across candidates via an atomic tie-breaker rather than favoring lexicographically first node IDs.
-- **Cache affinity & imbalance decay**:
-  - An authoritative exact vLLM token match (including `0`) overrides approximate character history for that node and receives full credit even below `cache_threshold`.
-  - Approximate character matches above `cache_threshold` receive at most `50%` credit, halving every `prefix.approximate_half_life_ms` since last recorded on that node, capped to the indexed prefix length.
-  - Cache credit decays continuously as a node's normalized load exceeds the least-loaded eligible candidate:
-    ```text
-    excess_requests          = max(0, load - min_load) * max_concurrency * weight
-    credit_divisor           = 1 + excess_requests / max(1, balance_abs_threshold) / balance_rel_threshold
-    incoming_uncached_tokens = input_tokens - floor(cached_tokens * confidence / credit_divisor)
-    ```
-- **Workload accounting**: Each lease tracks its assigned prefill and estimated output work. The first observed generation event (text, reasoning, or tool output; never pings or metadata) clears pending prefill while keeping concurrency and decode reservations until EOF, failure, timeout, or cancellation. Input work uses exact token IDs when available, else a full-prompt text heuristic (~4 ASCII or ~1 non-ASCII char/token, excluding encoded media blobs). Output work uses recent reported per-completion output length (default `256` tokens), capped by the request's output token limit and multiplied by completion count (`n` and Completions batch size; `0` for Embeddings and `count_tokens`).
+Setting `ESTUARY_ADAPTIVE_PHYSICS=false` selects the legacy linear weighted formula (`load_weight`, `prefill_weight`, `decode_weight`, `latency_weight`, `error_weight`).
 
 ---
 

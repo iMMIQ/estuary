@@ -34,6 +34,11 @@ pub(super) async fn admin_index() -> Response {
     embedded_admin_response("index.html", false, false)
 }
 
+fn is_spa_route(path: &str) -> bool {
+    let first = path.split('/').next().unwrap_or_default();
+    matches!(first, "upstreams" | "logs")
+}
+
 pub(super) async fn admin_asset(Path(asset): Path<String>, headers: HeaderMap) -> Response {
     if has_asset(&asset) {
         return embedded_admin_response(
@@ -42,7 +47,7 @@ pub(super) async fn admin_asset(Path(asset): Path<String>, headers: HeaderMap) -
             accepts_gzip(&headers),
         );
     }
-    if !asset.rsplit('/').next().unwrap_or_default().contains('.') {
+    if is_spa_route(&asset) {
         return embedded_admin_response("index.html", false, false);
     }
     StatusCode::NOT_FOUND.into_response()

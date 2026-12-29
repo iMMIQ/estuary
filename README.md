@@ -10,7 +10,8 @@ Estuary is a self-hosted Rust gateway for OpenAI-compatible model servers. It ex
 ## Features
 
 - **Unified client protocols**: OpenAI Chat Completions, Responses, Completions, Embeddings, Models, and Anthropic Messages (including `count_tokens`), all normalized onto upstream Chat Completions for generation.
-- **Load- and prefix-aware scheduling**: Per-node concurrency caps, weighted load/prefill/decode/latency/error scoring, approximate radix-tree prefix affinity for any server, and exact KV-block routing for vLLM 0.25+.
+- **Load- and prefix-aware scheduling**: Physics-grounded SLO-aware KV scheduling (PSKS v2) with per-node concurrency caps, online prefill/TPOT estimation, KV-pressure preemption barriers, bounded cache-aware queueing, approximate radix-tree prefix affinity for any server, and exact KV-block routing for vLLM 0.25+.
+- **Native engine telemetry**: First-class `vllm` (0.25+ with optional ZMQ exact KV events) and `orinfer` providers alongside generic `openai`-compatible backends.
 - **Live control plane**: SQLite-backed node registry with live configuration updates without draining active requests, optimistic revision locking, active health probes, circuit breakers, and bounded retries.
 - **Built-in security controls**: Optional static public API keys, per-key/IP RPM throttling, persisted per-IP connection limits, management token authentication, and optional BLAKE3 authenticated encryption for stored upstream credentials.
 - **Observability & optional session logs**: Real-time dashboard with smoothed rates and histograms, OpenMetrics `/metrics`, and optional content-deduplicated session logging in an independent SQLite database.
@@ -53,7 +54,7 @@ Open `http://127.0.0.1:9090/admin/` and add an upstream node with:
 - a unique node ID;
 - an absolute OpenAI-compatible `base_url` (typically ending in `/v1`);
 - at least one public-to-upstream model mapping (`*` preserves the requested model name);
-- a positive `max_concurrency` limit and provider type (`openai` or `vllm`).
+- a positive `max_concurrency` limit and provider type (`openai`, `vllm`, or `orinfer`).
 
 An empty database starts normally, and `/health/ready` remains `503` until at least one node is routable.
 
@@ -81,6 +82,7 @@ For Claude Code, Codex, OpenCode, and full protocol details, see [API & Clients]
 | [Configuration & Security](docs/configuration.md) | Process flags/env vars, node schema, live hot-updates, authentication, rate limiting, and credential encryption. |
 | [API & Clients](docs/api.md) | Public inference endpoints, protocol adaptation boundaries, Claude Code / Codex / OpenCode setup, and Admin API. |
 | [vLLM Provider](docs/vllm.md) | vLLM 0.25+ version gate, telemetry, shared tokenization, ZMQ KV events, and exact cache routing. |
+| [Orinfer Provider](docs/orinfer.md) | Orinfer readiness/restart detection, `orinfer_*` telemetry, strict-schema compatibility, and engine timings. |
 | [Observability & Metrics](docs/observability.md) | Dashboard smoothing/histograms, `/admin/api/observability`, and OpenMetrics `/metrics` reference. |
 | [Session Logging](docs/session-logging.md) | Independent SQLite request/session capture, content deduplication, redaction, retention, and query limits. |
 | [Architecture](docs/architecture.md) | Request pipeline, scheduling math, prefix/KV directories, hot-updates, and system boundaries. |

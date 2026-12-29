@@ -1,6 +1,6 @@
 # API & Clients
 
-[Documentation Index](README.md) | [Configuration & Security](configuration.md) | [vLLM Provider](vllm.md)
+[Documentation Index](README.md) | [Configuration & Security](configuration.md) | [vLLM Provider](vllm.md) | [Orinfer Provider](orinfer.md)
 
 Estuary exposes two HTTP planes on separate ports: a **public inference API** (`--listen`, default `0.0.0.0:8080`) and a **management control plane** (`--admin-listen`, default `127.0.0.1:9090`).
 
@@ -49,7 +49,7 @@ Gateway errors match the caller's protocol (`{"error": {"message", "type", "para
 
 ## Protocol Compatibility & Shared Chat Backend
 
-Client `/v1/messages`, `/v1/responses`, and `/v1/chat/completions` all target upstream `/v1/chat/completions`, regardless of provider type (`openai` or `vllm`). Protocol conversion happens once before prefix lookup and node selection, independent of `User-Agent` or model family, using the vendored MIT-licensed `deepseek-recipe` protocol types (without DeepSeek prompt encoders, tokenizers, or sampling overrides).
+Client `/v1/messages`, `/v1/responses`, and `/v1/chat/completions` all target upstream `/v1/chat/completions`, regardless of provider type (`openai`, `vllm`, or `orinfer`). Protocol conversion happens once before prefix lookup and node selection, independent of `User-Agent` or model family, using the vendored MIT-licensed `deepseek-recipe` protocol types (without DeepSeek prompt encoders, tokenizers, or sampling overrides). For `orinfer` nodes, Estuary additionally strips router-only and no-op default hints rejected by Orinfer's strict request schema (see [Orinfer Provider](orinfer.md#request-compatibility--engine-timings)).
 
 ### Anthropic Messages (`/v1/messages`, `/v1/messages/count_tokens`)
 
@@ -58,7 +58,7 @@ Client `/v1/messages`, `/v1/responses`, and `/v1/chat/completions` all target up
 - Emits SSE `ping` keep-alive events every 10 seconds during idle periods.
 - Strips Claude Code's standalone single-line `x-anthropic-billing-header:` system blocks and removes no-op `context_management` edits (`clear_thinking_20251015` with `keep: "all"`).
 - Keeps inline system reminders in their original conversation position as user blocks rather than merging them into the leading system prompt.
-- `/v1/messages/count_tokens` converts the request to Chat JSON and posts it to upstream `/v1/chat/completions/render`, returning the rendered token count. (On vLLM 0.30+, enable `--enable-scale-out`; see [vLLM Provider](vllm.md).)
+- `/v1/messages/count_tokens` converts the request to Chat JSON (omitting `stream_options` and setting `stream: false`) and posts it to upstream `/v1/chat/completions/render`, returning the rendered token count. (On vLLM 0.30+, enable `--enable-scale-out`; see [vLLM Provider](vllm.md) and [Orinfer Provider](orinfer.md).)
 
 ### OpenAI Responses (`/v1/responses`)
 
@@ -144,7 +144,7 @@ Configure an OpenAI-compatible provider pointing to `http://127.0.0.1:8080/v1` (
 
 | Method and path | Query / Body | Behavior |
 | --- | --- | --- |
-| `POST /admin/api/nodes/preflight` | `?clear_api_key=bool&clear_headers=bool`; body: `NodeConfig` | Validates config and probes health/vLLM compatibility without saving. Preserves stored credentials for an existing `id` unless explicitly cleared. |
+| `POST /admin/api/nodes/preflight` | `?clear_api_key=bool&clear_headers=bool`; body: `NodeConfig` | Validates config and probes health/provider (`vllm` or `orinfer`) compatibility without saving. Preserves stored credentials for an existing `id` unless explicitly cleared. |
 | `GET /admin/api/nodes` | Optional `If-None-Match` | Lists stored nodes merged with live runtime, admission, and exact-KV snapshots. Supports weak content-derived `ETag: W/"rev-<n>-<hash>"` (`304 Not Modified`) with `Cache-Control: no-cache`. |
 | `POST /admin/api/nodes` | Body: `NodeConfig` | Validates, probes, persists, and adds a new node (`201 Created`). |
 | `GET /admin/api/nodes/{id}` | — | Returns one node's redacted config, credential source metadata, revision, runtime, and admission state. |
@@ -175,8 +175,9 @@ Legacy read/drain aliases `GET /admin/nodes` and `PUT`/`DELETE /admin/nodes/{id}
 
 Served from `/admin/` out of embedded precompressed `.gz` assets (decompressed on the fly if the client does not advertise `Accept-Encoding: gzip`), the web UI provides:
 
-- **Overview**: Fleet health, capacity, smoothed throughput/latency charts, active client IP counts, and per-IP connection limit controls.
-- **Upstreams & Node Details**: Searchable/filterable node list, runtime & vLLM telemetry, model mapping/protocol review, and drain/resume/delete actions.
-- **Node Editor**: Three-step wizard with live validation, connection preflight testing (invalidated on draft edits), unsaved-draft warnings, and optimistic revision-conflict resolution (reload or field-level merge).
-- **Session Logs**: Time/session filtering, cursor pagination, per-attempt timings, and expandable client/upstream payloads.
+- **Navigation & Workspace**: Browser URL routing (`/admin/`, `/admin/upstreams/*`, `/admin/logs/*`), dark/light/system theme switching, English / Simplified Chinese localization, `Cmd/Ctrl+K` command palette, and live/pause refresh controls.
+- **Overview**: Bento fleet-status layout with interactive filter cards, smoothed interactive SVG throughput/latency charts (synchronized crosshairs, floating tooltips, `1m`/`5m`/`15m` windows), active client IPs, and click-to-prefill per-IP connection limits.
+- **Upstreams & Node Details**: Sortable, searchable, paginated node table with KV-cache bars, quick actions, runtime and `vllm`/`orinfer` telemetry tabs, model mapping/capability review, and drain/resume/delete controls.
+- **Node Editor**: Guided configuration form with provider presets (`vllm`, `orinfer`, `openai`), live contract validation, connection preflight testing (invalidated on draft edits), unsaved-changes confirmation modal, and optimistic revision-conflict resolution (reload or field-level merge).
+- **Session Logs**: Time/session filtering, cursor pagination, per-attempt latency waterfall bars, and expandable conversation / highlighted-JSON client and upstream payload views.
 - **Live Sync**: Subscribes to `/admin/api/events` for immediate config-change refreshes alongside 5-second visibility-aware polling with exponential backoff and explicit stale-data notices.

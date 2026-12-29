@@ -66,7 +66,11 @@ Every CLI flag has a matching `ESTUARY_*` environment variable. Run `estuary --h
 | `ESTUARY_DECODE_WEIGHT` | `--decode-weight` | `0.25` | Weight of pending + estimated output tokens (`0.0` disables token decode scoring). |
 | `ESTUARY_PREFILL_TOKEN_SCALE` | `--prefill-token-scale` | `4096` | Prefill tokens per score unit (before node weight). |
 | `ESTUARY_DECODE_TOKEN_SCALE` | `--decode-token-scale` | `1024` | Decode tokens per score unit (before node weight). |
-| `ESTUARY_TARGET_LATENCY_MS` | `--target-latency-ms` | `1000.0` | Latency normalization denominator in milliseconds. |
+| `ESTUARY_TARGET_LATENCY_MS` | `--target-latency-ms` | `1000.0` | TTFT / header latency normalization denominator in milliseconds. |
+| `ESTUARY_TARGET_TPOT_MS` | `--target-tpot-ms` | `50.0` | Target inter-token latency (TPOT) SLO in milliseconds used by PSKS v2 avoidable TPOT hinge scoring. |
+| `ESTUARY_KV_PRESSURE_WEIGHT` | `--kv-pressure-weight` | `4.0` | Weight of smooth KV-cache preemption barrier and convex active-KV pressure in PSKS v2. |
+| `ESTUARY_EVICTION_WEIGHT` | `--eviction-weight` | `0.6` | Weight of high-water KV eviction risk for large incoming uncached prefills in PSKS v2. |
+| `ESTUARY_ADAPTIVE_PHYSICS` | `--adaptive-physics` | `true` | Enable PSKS v2 physics-grounded SLO-aware KV scheduling (`false` falls back to legacy linear scoring). |
 | `ESTUARY_REQUEST_STATS_STALE_MS` | `--request-stats-stale-ms` | `60000` | Staleness window for per-node latency, error, and typical output token samples. |
 | `ESTUARY_PREFIX_ENABLED` | `--prefix-enabled` | `true` | Enable prompt-prefix cache affinity (exact and approximate). |
 | `ESTUARY_PREFIX_CACHE_THRESHOLD` | `--prefix-cache-threshold` | `0.5` | Minimum approximate match ratio (`0.0`–`1.0`) for approximate credit and remote vLLM tokenization gating. |
@@ -120,7 +124,7 @@ Nodes are persisted in SQLite (`node_configs`) and managed through `/admin/` or 
 | `api_key_env` | No | `null` | Environment variable name holding the upstream Bearer token. |
 | `headers` | No | `{}` | Custom static headers sent to upstream (values encrypted when `ESTUARY_CONFIG_ENCRYPTION_KEY` is set). |
 | `headers_from_env` | No | `{}` | Map of `Header-Name -> ENV_VAR_NAME` resolved from process environment. |
-| `provider` | No | `openai` / `vllm` | Provider block: `type` (`"openai"` or `"vllm"`) plus vLLM telemetry/KV settings; see [vLLM Provider](vllm.md#configuration). |
+| `provider` | No | `openai` / `vllm` | Provider block: `type` (`"openai"`, `"vllm"`, or `"orinfer"`) plus telemetry/KV settings; see [vLLM Provider](vllm.md#configuration) and [Orinfer Provider](orinfer.md#configuration). |
 
 Reserved headers rejected in `headers` and `headers_from_env`: `connection`, `content-length`, `host`, `keep-alive`, `proxy-authenticate`, `proxy-authorization`, `proxy-connection`, `te`, `trailer`, `transfer-encoding`, `upgrade`, `x-gateway-request-id`.
 

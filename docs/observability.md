@@ -44,9 +44,9 @@ Primary gateway request telemetry covers `POST` to `/v1/chat/completions`, `/v1/
 
 **Streaming outcomes**: HTTP `200` alone does not establish success. Recognized terminal events mark `success`, explicit stream errors mark `failed`, downstream drops mark `cancelled`, and unrecognized EOF marks `unknown`. Gateway/model scopes count logical requests once; node scopes count attempts (including failed attempts before retry), attributing final latency and usage to the final node.
 
-### Engine Telemetry (vLLM) & Missing Data
+### Engine Telemetry (`vllm` / `orinfer`) & Missing Data
 
-The vLLM engine section reflects **all traffic processed by the vLLM engine**, including traffic bypassing Estuary. It aggregates per-series counter deltas before summing across nodes so counter resets (for example an engine restart) reset the baseline without spiking throughput. Fleet KV-cache usage is the maximum across fresh reporting nodes.
+The upstream engine section reflects **all traffic processed by telemetry-enabled engines (`vllm` and `orinfer`)**, including traffic bypassing Estuary. It aggregates per-series counter deltas before summing across nodes and scopes counter resets to the affected counter kind (for example on an engine restart detected via version or `instance_id` change) without spiking throughput or clearing unrelated 60-second history. Fleet KV-cache usage is the maximum across fresh reporting nodes.
 
 - `null` means unavailable, unsupported, stale, resetting, or not yet sampled (never fabricated as `0`).
 - Valid idle observations report `0` and decay EWMA toward zero.
@@ -88,7 +88,7 @@ Invalid `scope` or `window` returns `400`. Unknown node/model IDs return `200` w
 | `estuary_stream_cancellations_total` | Counter | `node` | Streaming bodies dropped before upstream EOF (usually client cancellation). |
 | `estuary_stream_errors_total` | Counter | `node` | Errors reading upstream response bodies. |
 
-### Node State, Workload & vLLM Gauges
+### Node State, Workload & Provider Gauges
 
 | Metric | Type | Labels | Meaning |
 | --- | --- | --- | --- |
@@ -100,9 +100,9 @@ Invalid `scope` or `window` returns `400`. Unknown node/model IDs return `200` w
 | `estuary_node_circuit_state` | Gauge | `node` | `0=closed`, `1=open`, `2=half_open`. |
 | `estuary_node_provider_ready` | Gauge | `node` | `1` if provider compatibility permits routing; else `0`. |
 | `estuary_node_provider_state` | Gauge | `node` | `0=generic`, `1=checking`, `2=ready`, `3=incompatible`. |
-| `estuary_node_upstream_running` | Gauge | `node` | Latest fresh vLLM running-request count. |
-| `estuary_node_upstream_waiting` | Gauge | `node` | Latest fresh vLLM waiting-request count. |
-| `estuary_node_kv_cache_usage_ratio` | Gauge | `node` | Latest vLLM KV-cache utilization ratio (`0.0`–`1.0`). |
+| `estuary_node_upstream_running` | Gauge | `node` | Latest fresh upstream (`vllm` / `orinfer`) running-request count. |
+| `estuary_node_upstream_waiting` | Gauge | `node` | Latest fresh upstream (`vllm` / `orinfer`) waiting-request count. |
+| `estuary_node_kv_cache_usage_ratio` | Gauge | `node` | Latest upstream (`vllm` / `orinfer`) KV-cache utilization ratio (`0.0`–`1.0`). |
 | `estuary_node_exact_kv_blocks` | Gauge | `node` | Blocks tracked in the node's exact KV directory. |
 | `estuary_node_exact_kv_bytes` | Gauge | `node` | Accounted memory bytes of the node's exact KV directory. |
 | `estuary_node_exact_kv_ready` | Gauge | `node` | `1` if the node's exact KV directory is authoritative; else `0`. |
@@ -165,5 +165,5 @@ All carry labels `{scope, name}` where `scope` is `fleet`, `node`, or `model` (b
 ## Cardinality Bounds & Lifecycle
 
 - **Scope cap**: Retains up to `ESTUARY_OBSERVABILITY_MAX_SCOPES` (default `32`, max `4096`) node scopes and model scopes plus `fleet`. Excess events increment `limited_events`; `fleet` totals always include every request.
-- **Identifier & series caps**: Scope IDs are limited to 1,024 bytes. Each vLLM node tracks up to 512 relevant labelled counter series (exceeding that reports unavailable rates instead of a truncated sum).
+- **Identifier & series caps**: Scope IDs are limited to 1,024 bytes. Each telemetry-enabled node (`vllm` or `orinfer`) tracks up to 512 relevant labelled counter series (exceeding that reports unavailable rates instead of a truncated sum).
 - **Resets**: Process restart clears all in-memory telemetry and generates a new `instance_id`. Replacing a node configuration advances its node instance ID and resets its per-node observability series so previous in-flight completions cannot contaminate the replacement. Scrape `/metrics` into an external time-series database for long-term retention or cross-instance aggregation.

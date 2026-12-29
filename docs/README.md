@@ -19,6 +19,7 @@ Each topic has a single authoritative document organized by role:
 | --- | --- |
 | [API & Clients](api.md) | Public inference routes, shared Chat Completions protocol bridge, compatibility boundaries, Claude Code / Codex / OpenCode setup, and the complete Admin API. |
 | [vLLM Provider](vllm.md) | vLLM 0.25+ version gate, Prometheus telemetry, shared tokenization cache, ZMQ KV events, exact routing, and per-request engine timings. |
+| [Orinfer Provider](orinfer.md) | Orinfer single-model `/health` readiness & restart detection, `orinfer_*` telemetry, strict-schema compatibility, and per-request engine timings. |
 
 ## Understand & Contribute
 
