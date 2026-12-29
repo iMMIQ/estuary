@@ -15,7 +15,11 @@ use super::UpstreamResponseMode;
 pub(super) fn copy_response_headers(source: &HeaderMap, destination: &mut HeaderMap) {
     let connection_headers = connection_header_names(source);
     for (name, value) in source {
-        if should_forward_response_header(name) && !connection_headers.contains(name) {
+        if should_forward_response_header(name)
+            && !connection_headers
+                .as_ref()
+                .is_some_and(|set| set.contains(name))
+        {
             destination.append(name, value.clone());
         }
     }
@@ -62,14 +66,18 @@ pub(super) fn apply_upstream_response_headers(
     }
 }
 
-pub(super) fn connection_header_names(headers: &HeaderMap) -> HashSet<HeaderName> {
-    headers
+pub(super) fn connection_header_names(headers: &HeaderMap) -> Option<HashSet<HeaderName>> {
+    if !headers.contains_key("connection") {
+        return None;
+    }
+    let names: HashSet<HeaderName> = headers
         .get_all("connection")
         .iter()
         .filter_map(|value| value.to_str().ok())
         .flat_map(|value| value.split(','))
         .filter_map(|name| HeaderName::from_bytes(name.trim().as_bytes()).ok())
-        .collect()
+        .collect();
+    (!names.is_empty()).then_some(names)
 }
 
 pub(super) fn should_forward_request_header(name: &HeaderName) -> bool {

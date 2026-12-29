@@ -97,9 +97,9 @@ async fn tokenize_server(
 fn tokenization_lru_access_log_remains_bounded_on_hot_hits() {
     let mut cache = TokenizationCache::new(4);
     let key = [7; 32];
-    cache.insert(key, vec![1, 2, 3]);
+    cache.insert(key, Arc::from([1, 2, 3]));
     for _ in 0..10_000 {
-        assert_eq!(cache.get(&key), Some(vec![1, 2, 3]));
+        assert_eq!(cache.get(&key).as_deref(), Some(&[1, 2, 3][..]));
     }
     assert_eq!(cache.values.len(), 1);
     assert_eq!(cache.values.cap().get(), 4);
@@ -108,8 +108,8 @@ fn tokenization_lru_access_log_remains_bounded_on_hot_hits() {
 #[test]
 fn tokenization_lru_enforces_its_byte_budget() {
     let mut cache = TokenizationCache::with_max_bytes(10, 300);
-    cache.insert([1; 32], vec![1; 10]);
-    cache.insert([2; 32], vec![2; 10]);
+    cache.insert([1; 32], Arc::from(vec![1; 10]));
+    cache.insert([2; 32], Arc::from(vec![2; 10]));
     assert!(cache.used_bytes <= cache.max_bytes);
     assert_eq!(cache.values.len(), 1);
     assert!(cache.get(&[1; 32]).is_none());
@@ -643,7 +643,7 @@ async fn tokenizes_chat_with_the_upstream_model_name() {
             true,
         )
         .await;
-    assert_eq!(tokens.tokens, Some(vec![1, 2, 3]));
+    assert_eq!(tokens.tokens.as_deref(), Some(&[1, 2, 3][..]));
     assert_eq!(tokens.outcome, "upstream_success");
     server.abort();
 }
@@ -723,7 +723,7 @@ async fn chat_versions_share_render_cache_gating_and_exact_routing() {
             .tokenize_for_routing(&client, endpoint, "public", &body, true)
             .await;
         assert_eq!(result.outcome, "upstream_success");
-        assert_eq!(result.tokens, Some(vec![1, 2, 3]));
+        assert_eq!(result.tokens.as_deref(), Some(&[1, 2, 3][..]));
         assert_eq!(result.node_ids, Some(vec![node.id().to_owned()]));
         let (actual_endpoint, payload) = receiver.try_recv().unwrap();
         assert_eq!(actual_endpoint, endpoint);
@@ -739,7 +739,7 @@ async fn chat_versions_share_render_cache_gating_and_exact_routing() {
             Some(&body),
             &PrefixConfig::default(),
         );
-        input.set_scoped_token_ids(result.tokens.unwrap(), result.node_ids);
+        input.set_shared_token_ids(result.tokens.unwrap(), result.node_ids);
         let selected = scheduler
             .acquire(
                 Some("public"),
@@ -802,7 +802,7 @@ async fn token_ids_are_shared_by_normalized_model_pool_candidates() {
     let result = manager
         .tokenize_for_routing(&test_client(), "chat/completions", "public", &body, true)
         .await;
-    assert_eq!(result.tokens, Some(vec![1, 2, 3]));
+    assert_eq!(result.tokens.as_deref(), Some(&[1, 2, 3][..]));
     assert_eq!(
         result.node_ids,
         Some(vec!["a-chat".into(), "b-chat".into()])
@@ -886,7 +886,7 @@ async fn chat_keeps_legacy_tokenization_when_renderer_is_disabled() {
                 .tokenize_for_routing(&test_client(), "chat/completions", "public", &body, true)
                 .await;
             assert_eq!(result.outcome, expected);
-            assert_eq!(result.tokens, Some(vec![1, 2, 3]));
+            assert_eq!(result.tokens.as_deref(), Some(&[1, 2, 3][..]));
         }
         assert_eq!(receiver.try_recv().unwrap(), "render");
         assert_eq!(receiver.try_recv().unwrap(), "tokenize");
@@ -1226,4 +1226,73 @@ async fn monitor_notifies_waiters_when_waiting_block_clears_after_staleness_wind
     let _ = shutdown_tx.send(true);
     let _ = monitor.await;
     server.abort();
+}
+
+#[tokio::test]
+async fn routing_tokenization_avoids_straggler_and_cools_down_failing_node() {
+    let (slow_url, slow_calls, slow_server) = tokenize_server(false, Duration::ZERO).await;
+    let (fast_url, fast_calls, fast_server) = tokenize_server(true, Duration::ZERO).await;
+    let slow = vllm_node_with_id("a-slow", &slow_url, 500);
+    let fast = vllm_node_with_id("b-fast", &fast_url, 500);
+    slow.record_vllm_ready("0.25.0".to_owned());
+    fast.record_vllm_ready("0.25.0".to_owned());
+
+    // Mark "a-slow" as a straggler (high TPOT) while keeping "b-fast" healthy
+    // even with active load, verifying healthy/fast nodes outrank idle stragglers.
+    let notify = Arc::new(tokio::sync::Notify::new());
+    {
+        let slow_lease = slow.try_acquire(Arc::clone(&notify)).unwrap();
+        slow_lease.record_decode_progress(1, Duration::from_millis(200));
+    }
+    let held_fast = fast.try_acquire(notify).unwrap();
+    held_fast.record_decode_progress(10, Duration::from_millis(50));
+
+    let scheduler = Arc::new(Scheduler::new(
+        vec![Arc::clone(&slow), Arc::clone(&fast)],
+        crate::config::RoutingConfig::default(),
+    ));
+    seed_exact_cache(&scheduler, &slow);
+    seed_exact_cache(&scheduler, &fast);
+    let manager = VllmManager::new(scheduler);
+    let client = test_client();
+    let body = json!({"messages": [{"role": "user", "content": "hello straggler test"}]});
+
+    let res = manager
+        .tokenize_for_routing(&client, "chat/completions", "public", &body, true)
+        .await;
+    assert_eq!(res.outcome, "upstream_success");
+    assert_eq!(res.tokens.as_deref(), Some(&[1, 2, 3][..]));
+    assert_eq!(slow_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(fast_calls.load(Ordering::Relaxed), 1);
+
+    // Also verify consecutive failures put a node into temporary cooldown.
+    let solo_scheduler = Arc::new(Scheduler::new(
+        vec![Arc::clone(&slow)],
+        crate::config::RoutingConfig::default(),
+    ));
+    seed_exact_cache(&solo_scheduler, &slow);
+    let solo_manager = VllmManager::new(solo_scheduler);
+    for attempt in 0..3 {
+        let failing_body =
+            json!({"messages": [{"role": "user", "content": format!("fail-{attempt}")}]});
+        let r = solo_manager
+            .tokenize_for_routing(&client, "chat/completions", "public", &failing_body, true)
+            .await;
+        assert_eq!(r.outcome, "upstream_error");
+    }
+    assert_eq!(slow_calls.load(Ordering::Relaxed), 3);
+    let cooled = solo_manager
+        .tokenize_for_routing(
+            &client,
+            "chat/completions",
+            "public",
+            &json!({"messages": [{"role": "user", "content": "after-cooldown"}]}),
+            true,
+        )
+        .await;
+    assert_eq!(cooled.outcome, "cooldown");
+    assert_eq!(slow_calls.load(Ordering::Relaxed), 3);
+
+    slow_server.abort();
+    fast_server.abort();
 }

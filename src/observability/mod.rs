@@ -4,14 +4,17 @@ mod window;
 
 use std::{
     collections::{HashMap, VecDeque},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 pub use estuary_contract::observability::{
     Counts, Distribution, Peaks, Point, Pressure, Rate, Rates, ScopeSnapshot, Snapshot,
 };
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 
 use crate::{
     node::{EngineTelemetry, NodeSnapshot},
@@ -198,20 +201,15 @@ fn ratio(numerator: u64, denominator: u64) -> Option<f64> {
     (denominator > 0).then(|| (numerator as f64 / denominator as f64).clamp(0.0, 1.0))
 }
 
-#[derive(Debug, Default)]
-struct State {
-    fleet: Series,
-    nodes: HashMap<String, Series>,
-    models: HashMap<String, Series>,
-    limited_events: u64,
-}
-
 #[derive(Debug)]
 pub struct Observability {
     started: Instant,
     instance_id: String,
     max_scopes_per_kind: usize,
-    state: Mutex<State>,
+    fleet: Mutex<Series>,
+    nodes: RwLock<HashMap<String, Arc<Mutex<Series>>>>,
+    models: RwLock<HashMap<String, Arc<Mutex<Series>>>>,
+    limited_events: AtomicU64,
 }
 impl Observability {
     pub fn new() -> Arc<Self> {
@@ -222,22 +220,51 @@ impl Observability {
             started: Instant::now(),
             instance_id: uuid::Uuid::now_v7().to_string(),
             max_scopes_per_kind: max_scopes_per_kind.max(1),
-            state: Mutex::new(State::default()),
+            fleet: Mutex::new(Series::default()),
+            nodes: RwLock::new(HashMap::new()),
+            models: RwLock::new(HashMap::new()),
+            limited_events: AtomicU64::new(0),
         })
     }
     pub(crate) fn begin(self: &Arc<Self>) -> Arc<Observation> {
         Observation::new(Arc::clone(self))
     }
+    fn get_or_create_scope(
+        &self,
+        map: &RwLock<HashMap<String, Arc<Mutex<Series>>>>,
+        key: &str,
+        created_at: f64,
+    ) -> Option<Arc<Mutex<Series>>> {
+        if key.len() > 1024 {
+            self.limited_events.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        if let Some(existing) = map.read().get(key).cloned() {
+            return Some(existing);
+        }
+        let mut guard = map.write();
+        if let Some(existing) = guard.get(key).cloned() {
+            return Some(existing);
+        }
+        if guard.len() >= self.max_scopes_per_kind {
+            self.limited_events.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        let created = Arc::new(Mutex::new(Series::new(created_at)));
+        guard.insert(key.to_owned(), Arc::clone(&created));
+        Some(created)
+    }
     pub(crate) fn configure_models(&self, models: Vec<String>) {
-        let mut state = self.state.lock();
+        let mut guard = self.models.write();
         for id in models.into_iter().filter(|id| id.len() <= 1024) {
-            if state.models.len() >= self.max_scopes_per_kind && !state.models.contains_key(&id) {
+            if guard.len() >= self.max_scopes_per_kind && !guard.contains_key(&id) {
                 break;
             }
-            state
-                .models
-                .entry(id)
-                .or_insert_with(|| Series::new(self.started.elapsed().as_secs_f64()));
+            guard.entry(id).or_insert_with(|| {
+                Arc::new(Mutex::new(Series::new(
+                    self.started.elapsed().as_secs_f64(),
+                )))
+            });
         }
     }
     fn record(
@@ -248,85 +275,53 @@ impl Observability {
         counts: Counts,
         values: [Option<f64>; 7],
     ) {
-        let mut state = self.state.lock();
         let elapsed = self.started.elapsed();
         let now = elapsed.as_secs();
         let created_at = elapsed.as_secs_f64();
         if fleet {
-            state.fleet.record(now, counts, values);
+            self.fleet.lock().record(now, counts, values);
         }
-        if let Some(model) = model {
-            if model.len() <= 1024
-                && (state.models.contains_key(model)
-                    || state.models.len() < self.max_scopes_per_kind)
-            {
-                state
-                    .models
-                    .entry(model.to_owned())
-                    .or_insert_with(|| Series::new(created_at))
-                    .record(now, counts, values);
-            } else {
-                state.limited_events += 1;
-            }
+        if let Some(model) = model
+            && let Some(series) = self.get_or_create_scope(&self.models, model, created_at)
+        {
+            series.lock().record(now, counts, values);
         }
-        if let Some((node, instance)) = node {
-            if node.len() <= 1024
-                && (state.nodes.contains_key(node) || state.nodes.len() < self.max_scopes_per_kind)
-            {
-                let series = state
-                    .nodes
-                    .entry(node.to_owned())
-                    .or_insert_with(|| Series::new(created_at));
-                if series.instance.is_some_and(|previous| previous > instance) {
-                    return;
-                }
-                if series.instance.is_some_and(|previous| previous < instance) {
-                    *series = Series::new(created_at);
-                }
-                series.instance = Some(instance);
-                series.record(now, counts, values);
-            } else {
-                state.limited_events += 1;
+        if let Some((node, instance)) = node
+            && let Some(series_lock) = self.get_or_create_scope(&self.nodes, node, created_at)
+        {
+            let mut series = series_lock.lock();
+            if series.instance.is_some_and(|previous| previous > instance) {
+                return;
             }
+            if series.instance.is_some_and(|previous| previous < instance) {
+                *series = Series::new(created_at);
+            }
+            series.instance = Some(instance);
+            series.record(now, counts, values);
         }
     }
     pub(crate) fn sync_node(&self, node: NodeSnapshot, fresh: bool) {
-        let mut state = self.state.lock();
         let now = self.started.elapsed().as_secs_f64();
         let at_unix_ms = unix_millis();
-        self.apply_node_snapshot(&mut state, node, fresh, now, at_unix_ms);
+        self.apply_node_snapshot(node, fresh, now, at_unix_ms);
     }
     pub(crate) fn retire_node(&self, id: &str) {
-        let mut state = self.state.lock();
-        if let Some(series) = state.nodes.get_mut(id) {
+        if let Some(series_lock) = self.nodes.read().get(id).cloned() {
+            let mut series = series_lock.lock();
             series.retired = true;
             series.pressure = Pressure::default();
             series.engine = EngineTelemetry::default();
         }
     }
-    fn apply_node_snapshot(
-        &self,
-        state: &mut State,
-        node: NodeSnapshot,
-        fresh: bool,
-        now: f64,
-        at_unix_ms: u64,
-    ) {
-        if node.id.len() > 1024
-            || (!state.nodes.contains_key(&node.id)
-                && state.nodes.len() >= self.max_scopes_per_kind)
-        {
-            state.limited_events += 1;
+    fn apply_node_snapshot(&self, node: NodeSnapshot, fresh: bool, now: f64, at_unix_ms: u64) {
+        let Some(series_lock) = self.get_or_create_scope(&self.nodes, &node.id, now) else {
             return;
-        }
+        };
         let is_vllm = node.provider == crate::config::ProviderKind::Vllm;
         let age = node
             .provider_telemetry_updated_unix_ms
             .map(|at| at_unix_ms.saturating_sub(at));
-        let series = state
-            .nodes
-            .entry(node.id)
-            .or_insert_with(|| Series::new(now));
+        let mut series = series_lock.lock();
         if series.instance.is_some_and(|id| id > node.instance_id) {
             series.retired = false;
             return;
@@ -355,11 +350,11 @@ impl Observability {
         };
     }
     pub(crate) fn sample(&self, nodes: Vec<(NodeSnapshot, bool)>, mut pressure: Pressure) {
-        let mut state = self.state.lock();
         let now = self.started.elapsed().as_secs_f64();
         let at_unix_ms = unix_millis();
-        for series in state.nodes.values_mut() {
-            series.retired = true;
+        let existing_nodes: Vec<Arc<Mutex<Series>>> = self.nodes.read().values().cloned().collect();
+        for series_lock in &existing_nodes {
+            series_lock.lock().retired = true;
         }
         let mut engines = Vec::new();
         for (node, fresh) in nodes {
@@ -389,19 +384,27 @@ impl Observability {
                     engines.push(node.engine.clone());
                 }
             }
-            self.apply_node_snapshot(&mut state, node, fresh, now, at_unix_ms);
+            self.apply_node_snapshot(node, fresh, now, at_unix_ms);
         }
-        state.fleet.engine = EngineTelemetry::aggregate(&engines, pressure.provider_nodes);
-        state.fleet.pressure = pressure;
-        state.fleet.sample(now, at_unix_ms);
-        for series in state.nodes.values_mut() {
+        let fleet_engine = EngineTelemetry::aggregate(&engines, pressure.provider_nodes);
+        {
+            let mut fleet = self.fleet.lock();
+            fleet.engine = fleet_engine;
+            fleet.pressure = pressure;
+            fleet.sample(now, at_unix_ms);
+        }
+        let all_nodes: Vec<Arc<Mutex<Series>>> = self.nodes.read().values().cloned().collect();
+        for series_lock in all_nodes {
+            let mut series = series_lock.lock();
             if series.retired {
                 series.pressure = Pressure::default();
                 series.engine = EngineTelemetry::default();
             }
             series.sample(now, at_unix_ms);
         }
-        for series in state.models.values_mut() {
+        let all_models: Vec<Arc<Mutex<Series>>> = self.models.read().values().cloned().collect();
+        for series_lock in all_models {
+            let mut series = series_lock.lock();
             series.pressure.active = series
                 .total
                 .started
@@ -412,23 +415,51 @@ impl Observability {
         }
     }
     pub fn snapshot(&self, kind: &str, id: &str, seconds: u64) -> Snapshot {
-        let state = self.state.lock();
         let now = self.started.elapsed().as_secs_f64();
-        let selected = match kind {
-            "node" => state.nodes.get(id),
-            "model" => state.models.get(id),
-            _ => Some(&state.fleet),
-        };
-        let mut nodes = state
+        let node_entries: Vec<(String, Arc<Mutex<Series>>)> = self
             .nodes
+            .read()
             .iter()
-            .map(|(id, series)| series.snapshot("node", id, now, seconds))
-            .collect::<Vec<_>>();
-        let mut models = state
+            .map(|(k, v)| (k.clone(), Arc::clone(v)))
+            .collect();
+        let model_entries: Vec<(String, Arc<Mutex<Series>>)> = self
             .models
+            .read()
             .iter()
-            .map(|(id, series)| series.snapshot("model", id, now, seconds))
-            .collect::<Vec<_>>();
+            .map(|(k, v)| (k.clone(), Arc::clone(v)))
+            .collect();
+
+        let mut selected = None;
+        let mut history = Vec::new();
+        let fleet = {
+            let guard = self.fleet.lock();
+            let snap = guard.snapshot("fleet", "", now, seconds);
+            if !matches!(kind, "node" | "model") {
+                selected = Some(guard.snapshot(kind, id, now, seconds));
+                history = guard.history.iter().cloned().collect();
+            }
+            snap
+        };
+        let mut nodes = Vec::with_capacity(node_entries.len());
+        for (node_id, series_lock) in node_entries {
+            let guard = series_lock.lock();
+            let snap = guard.snapshot("node", &node_id, now, seconds);
+            if kind == "node" && node_id == id {
+                selected = Some(snap.clone());
+                history = guard.history.iter().cloned().collect();
+            }
+            nodes.push(snap);
+        }
+        let mut models = Vec::with_capacity(model_entries.len());
+        for (model_id, series_lock) in model_entries {
+            let guard = series_lock.lock();
+            let snap = guard.snapshot("model", &model_id, now, seconds);
+            if kind == "model" && model_id == id {
+                selected = Some(snap.clone());
+                history = guard.history.iter().cloned().collect();
+            }
+            models.push(snap);
+        }
         nodes.sort_unstable_by(|a, b| a.id.cmp(&b.id));
         models.sort_unstable_by(|a, b| a.id.cmp(&b.id));
         Snapshot {
@@ -438,22 +469,36 @@ impl Observability {
             step_seconds: STEP,
             window_seconds: seconds,
             scope_limit_per_kind: self.max_scopes_per_kind,
-            limited_events: state.limited_events,
-            fleet: state.fleet.snapshot("fleet", "", now, seconds),
+            limited_events: self.limited_events.load(Ordering::Relaxed),
+            fleet,
             nodes,
             models,
-            selected: selected.map(|series| series.snapshot(kind, id, now, seconds)),
-            history: selected.map_or_default(|series| series.history.iter().cloned().collect()),
+            selected,
+            history,
         }
     }
     pub(crate) fn for_each_scope(&self, mut visit: impl FnMut(&str, &str, Counts)) {
-        let state = self.state.lock();
-        visit("fleet", "", state.fleet.total);
-        for (id, series) in &state.nodes {
-            visit("node", id, series.total);
+        let fleet_total = self.fleet.lock().total;
+        visit("fleet", "", fleet_total);
+        let node_entries: Vec<(String, Arc<Mutex<Series>>)> = self
+            .nodes
+            .read()
+            .iter()
+            .map(|(k, v)| (k.clone(), Arc::clone(v)))
+            .collect();
+        for (id, series_lock) in node_entries {
+            let total = series_lock.lock().total;
+            visit("node", &id, total);
         }
-        for (id, series) in &state.models {
-            visit("model", id, series.total);
+        let model_entries: Vec<(String, Arc<Mutex<Series>>)> = self
+            .models
+            .read()
+            .iter()
+            .map(|(k, v)| (k.clone(), Arc::clone(v)))
+            .collect();
+        for (id, series_lock) in model_entries {
+            let total = series_lock.lock().total;
+            visit("model", &id, total);
         }
     }
 }

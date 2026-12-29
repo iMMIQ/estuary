@@ -14,7 +14,7 @@ use serde_json::Value;
 use crate::{
     anthropic, chat_bridge,
     error::GatewayError,
-    prefix::{PrefixInput, routing_text},
+    prefix::{PrefixInput, PrefixMatch, routing_text},
     server::{AppState, IngressAdmissionHandle, RequestId},
     time::micros,
 };
@@ -273,8 +273,12 @@ async fn proxy_inner(
             &state.settings.routing.prefix,
         )
     };
+    let mut precomputed_prefix_match = None;
     if !count_tokens {
-        let allow_remote = state.scheduler.should_remote_tokenize(&prefix_input);
+        let (allow_remote, matched) = state
+            .scheduler
+            .should_remote_tokenize_with_match(&prefix_input);
+        precomputed_prefix_match = Some(matched);
         let tokenization = state
             .vllm
             .tokenize_for_routing(
@@ -293,7 +297,7 @@ async fn proxy_inner(
             log.event(tokenization.outcome);
         }
         if let Some(tokens) = tokenization.tokens {
-            prefix_input.set_scoped_token_ids(tokens, tokenization.node_ids);
+            prefix_input.set_shared_token_ids(tokens, tokenization.node_ids);
         }
     }
 
@@ -308,6 +312,7 @@ async fn proxy_inner(
             parsed_body: parsed,
             public_model,
             prefix_input,
+            precomputed_prefix_match,
             streaming,
             request_id,
             client_protocol,
@@ -333,6 +338,7 @@ struct ProxyRequest {
     parsed_body: Value,
     public_model: String,
     prefix_input: PrefixInput,
+    precomputed_prefix_match: Option<PrefixMatch>,
     streaming: bool,
     request_id: RequestId,
     client_protocol: ClientProtocol,

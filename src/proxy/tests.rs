@@ -60,7 +60,11 @@ fn strips_client_credentials_and_hop_headers() {
             HeaderValue::from_static("secret"),
         ),
     ]);
-    assert!(connection_header_names(&headers).contains(&HeaderName::from_static("x-remove-me")));
+    assert!(
+        connection_header_names(&headers)
+            .expect("connection headers present")
+            .contains(&HeaderName::from_static("x-remove-me"))
+    );
 }
 
 #[test]
@@ -299,4 +303,59 @@ fn chat_mapping_changes_only_model_and_render_options() {
         source["chat_template_kwargs"]
     );
     assert_eq!(mapped["return_mm_kwargs"], false);
+}
+
+#[test]
+fn model_alias_fast_splice_preserves_nested_model_keys_and_handles_edge_cases() {
+    // Nested `"model"` inside messages and escaped quotes must stay untouched.
+    let raw = br#"{"messages":[{"role":"user","content":"{\"model\":\"keep-me\"} and \\\"quote\\\""}],"nested":{"model":"nested-keep"},"model":"public"}"#;
+    let parsed: Value = serde_json::from_slice(raw).unwrap();
+    let original = Bytes::from_static(raw);
+    let patched = mapped_body(
+        &original,
+        Some(&parsed),
+        Some("upstream/\"quoted\""),
+        Some("public"),
+        false,
+    )
+    .unwrap();
+    let patched_val: Value = serde_json::from_slice(&patched).unwrap();
+    assert_eq!(patched_val["model"], "upstream/\"quoted\"");
+    assert_eq!(patched_val["nested"]["model"], "nested-keep");
+    assert_eq!(patched_val["messages"], parsed["messages"]);
+
+    // Duplicate top-level `"model"` keys fall back to DOM serialization cleanly.
+    let dup = br#"{"model":"old","messages":[],"model":"public"}"#;
+    let dup_parsed: Value = serde_json::from_slice(dup).unwrap();
+    let dup_patched = mapped_body(
+        &Bytes::from_static(dup),
+        Some(&dup_parsed),
+        Some("upstream"),
+        Some("public"),
+        false,
+    )
+    .unwrap();
+    let dup_val: Value = serde_json::from_slice(&dup_patched).unwrap();
+    assert_eq!(dup_val["model"], "upstream");
+    assert_eq!(
+        std::str::from_utf8(&dup_patched)
+            .unwrap()
+            .matches("\"model\"")
+            .count(),
+        1
+    );
+
+    // Escaped top-level key (`"mod\u0065l"`) falls back safely.
+    let esc = br#"{"mod\u0065l":"public","messages":[]}"#;
+    let esc_parsed: Value = serde_json::from_slice(esc).unwrap();
+    let esc_patched = mapped_body(
+        &Bytes::from_static(esc),
+        Some(&esc_parsed),
+        Some("upstream"),
+        Some("public"),
+        false,
+    )
+    .unwrap();
+    let esc_val: Value = serde_json::from_slice(&esc_patched).unwrap();
+    assert_eq!(esc_val["model"], "upstream");
 }

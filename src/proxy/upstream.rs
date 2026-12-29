@@ -31,11 +31,13 @@ pub(super) async fn proxy_with_retries(
         if let Some(telemetry) = &request.telemetry {
             telemetry.wait_started(false);
         }
+        let initial_match = request.precomputed_prefix_match.take();
         let selection = state
             .scheduler
-            .acquire(
+            .acquire_with_prefix_match(
                 Some(&request.public_model),
                 request.prefix_input.clone(),
+                initial_match.as_ref(),
                 &excluded,
                 request.original_body.len(),
             )
@@ -314,10 +316,14 @@ pub(super) async fn proxy_with_retries(
 }
 
 fn build_upstream_headers(request: &ProxyRequest, node: &crate::node::Node) -> HeaderMap {
-    let mut headers = HeaderMap::new();
+    let mut headers = HeaderMap::with_capacity(request.headers.len() + node.headers().len() + 1);
     let connection_headers = connection_header_names(&request.headers);
     for (name, value) in &request.headers {
-        if should_forward_request_header(name) && !connection_headers.contains(name) {
+        if should_forward_request_header(name)
+            && !connection_headers
+                .as_ref()
+                .is_some_and(|set| set.contains(name))
+        {
             headers.append(name, value.clone());
         }
     }
@@ -403,9 +409,10 @@ fn restore_field(object: &mut Map<String, Value>, key: &str, patched: PatchedFie
     }
 }
 
-/// Serialize the upstream request body by temporarily patching only the
-/// top-level fields (`model`, `return_mm_kwargs`, `stream`) in place and
-/// restoring them afterwards, avoiding a full deep clone of large JSON prompts.
+/// Serialize the upstream request body by splicing only the top-level `"model"`
+/// bytes when possible, or otherwise temporarily patching only top-level fields
+/// (`model`, `return_mm_kwargs`, `stream`) in place and restoring them
+/// afterwards, avoiding a full deep clone of large JSON prompts.
 pub(super) fn mapped_body_in_place(
     original: &Bytes,
     parsed: Option<&mut Value>,
@@ -413,13 +420,19 @@ pub(super) fn mapped_body_in_place(
     public_model: Option<&str>,
     count_tokens: bool,
 ) -> Result<Bytes, GatewayError> {
-    if upstream_model == public_model && !count_tokens {
+    if (upstream_model == public_model || upstream_model.is_none()) && !count_tokens {
         return Ok(original.clone());
     }
     let value = parsed.ok_or(GatewayError::InvalidJson)?;
     let object = value.as_object_mut().ok_or_else(|| {
         GatewayError::InvalidRequest("JSON request body must be an object".to_owned())
     })?;
+    if !count_tokens
+        && let Some(target_model) = upstream_model
+        && let Some(patched) = replace_top_level_model_bytes(original, target_model)
+    {
+        return Ok(patched);
+    }
     let previous_model = patch_field(object, "model", upstream_model.map(Into::into));
     let previous_mm = patch_field(
         object,
@@ -436,6 +449,132 @@ pub(super) fn mapped_body_in_place(
     restore_field(object, "return_mm_kwargs", previous_mm);
     restore_field(object, "stream", previous_stream);
     encoded
+}
+
+fn skip_json_ws(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+        i += 1;
+    }
+    i
+}
+
+fn scan_json_string(bytes: &[u8], start: usize) -> Option<(usize, bool)> {
+    if bytes.get(start) != Some(&b'"') {
+        return None;
+    }
+    let mut i = start + 1;
+    let mut has_escape = false;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => return Some((i + 1, has_escape)),
+            b'\\' => {
+                has_escape = true;
+                i += 2;
+                if i > bytes.len() {
+                    return None;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn scan_json_value(bytes: &[u8], start: usize) -> Option<usize> {
+    let first = *bytes.get(start)?;
+    match first {
+        b'"' => scan_json_string(bytes, start).map(|(end, _)| end),
+        b'{' | b'[' => {
+            let mut depth = 0usize;
+            let mut i = start;
+            while i < bytes.len() {
+                match bytes[i] {
+                    b'"' => {
+                        let (end, _) = scan_json_string(bytes, i)?;
+                        i = end;
+                    }
+                    b'{' | b'[' => {
+                        depth += 1;
+                        i += 1;
+                    }
+                    b'}' | b']' => {
+                        depth = depth.checked_sub(1)?;
+                        i += 1;
+                        if depth == 0 {
+                            return Some(i);
+                        }
+                    }
+                    _ => i += 1,
+                }
+            }
+            None
+        }
+        _ => {
+            let mut i = start;
+            while i < bytes.len()
+                && !matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n' | b',' | b'}' | b']')
+            {
+                i += 1;
+            }
+            (i > start).then_some(i)
+        }
+    }
+}
+
+/// Fast-path rewrite of only the top-level `"model"` field in raw JSON bytes,
+/// avoiding full DOM serialization for large prompts when aliasing model names.
+/// Returns `None` on any ambiguity so the caller falls back to `serde_json::to_vec`.
+fn replace_top_level_model_bytes(original: &[u8], upstream_model: &str) -> Option<Bytes> {
+    let mut i = skip_json_ws(original, 0);
+    if original.get(i) != Some(&b'{') {
+        return None;
+    }
+    i = skip_json_ws(original, i + 1);
+    let mut model_value_span: Option<(usize, usize)> = None;
+    let mut first_field = true;
+    while i < original.len() {
+        if original[i] == b'}' {
+            i = skip_json_ws(original, i + 1);
+            if i != original.len() {
+                return None;
+            }
+            let (val_start, val_end) = model_value_span?;
+            let replacement = serde_json::to_vec(upstream_model).ok()?;
+            let mut out =
+                Vec::with_capacity(original.len() - (val_end - val_start) + replacement.len());
+            out.extend_from_slice(&original[..val_start]);
+            out.extend_from_slice(&replacement);
+            out.extend_from_slice(&original[val_end..]);
+            return Some(Bytes::from(out));
+        }
+        if !first_field {
+            if original[i] != b',' {
+                return None;
+            }
+            i = skip_json_ws(original, i + 1);
+        }
+        first_field = false;
+        let key_start = i;
+        let (key_end, key_has_escape) = scan_json_string(original, key_start)?;
+        if key_has_escape {
+            return None;
+        }
+        let key_bytes = &original[key_start + 1..key_end - 1];
+        i = skip_json_ws(original, key_end);
+        if original.get(i) != Some(&b':') {
+            return None;
+        }
+        let val_start = skip_json_ws(original, i + 1);
+        let val_end = scan_json_value(original, val_start)?;
+        if key_bytes == b"model" {
+            if model_value_span.is_some() {
+                return None;
+            }
+            model_value_span = Some((val_start, val_end));
+        }
+        i = skip_json_ws(original, val_end);
+    }
+    None
 }
 
 #[cfg(test)]

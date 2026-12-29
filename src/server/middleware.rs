@@ -7,7 +7,7 @@ use std::{
 };
 
 use axum::{
-    body::{Body, HttpBody as _},
+    body::Body,
     extract::{Request, State},
     http::{
         HeaderValue, Method, StatusCode,
@@ -18,7 +18,7 @@ use axum::{
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use bytes::Bytes;
-use futures_util::Stream;
+use http_body::{Body as HttpBodyTrait, Frame, SizeHint};
 use parking_lot::Mutex;
 use subtle::ConstantTimeEq;
 use tracing::info;
@@ -96,10 +96,11 @@ struct SessionLogHook {
     streaming: bool,
 }
 
-/// Single custom `Stream` adapter replacing nested `async_stream::stream!`
-/// wrappers on the public inference path.
-struct ObservedStream {
-    inner: axum::body::BodyDataStream,
+/// Single custom `http_body::Body` adapter replacing nested `Stream` wrappers
+/// on the public inference path while preserving exact `size_hint()` so Hyper
+/// can emit `Content-Length` and avoid unnecessary chunked framing.
+struct ObservedBody {
+    inner: Body,
     _response_guard: ResponseGuard,
     telemetry: Option<TelemetryHook>,
     session_log: Option<SessionLogHook>,
@@ -107,10 +108,10 @@ struct ObservedStream {
     finished: bool,
 }
 
-impl ObservedStream {
+impl ObservedBody {
     fn into_body(inner: Body, response_guard: ResponseGuard, hooks: ResponseHooksState) -> Body {
-        Body::from_stream(Self {
-            inner: inner.into_data_stream(),
+        Body::new(Self {
+            inner,
             _response_guard: response_guard,
             telemetry: hooks.telemetry,
             session_log: hooks.session_log,
@@ -133,32 +134,41 @@ impl ObservedStream {
     }
 }
 
-impl Stream for ObservedStream {
-    type Item = Result<Bytes, axum::Error>;
+impl HttpBodyTrait for ObservedBody {
+    type Data = Bytes;
+    type Error = axum::Error;
 
-    fn poll_next(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Option<Self::Item>> {
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
         let this = self.get_mut();
-        match Pin::new(&mut this.inner).poll_next(cx) {
+        match Pin::new(&mut this.inner).poll_frame(cx) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(None) => {
                 this.mark_complete();
                 Poll::Ready(None)
             }
-            Poll::Ready(Some(Ok(bytes))) => {
-                if let Some(log) = &this.session_log {
-                    log.observation.downstream_bytes(&bytes, log.streaming);
-                }
-                if let Some(left) = &mut this.remaining {
-                    *left = left.saturating_sub(bytes.len() as u64);
-                    let done = *left == 0;
-                    if let Some(telemetry) = &mut this.telemetry {
-                        telemetry.delivery.complete = done;
+            Poll::Ready(Some(Ok(frame))) => {
+                if let Some(bytes) = frame.data_ref() {
+                    if let Some(log) = &this.session_log {
+                        log.observation.downstream_bytes(bytes, log.streaming);
                     }
-                    if let Some(log) = &mut this.session_log {
-                        log.guard.1 = done;
+                    if let Some(left) = &mut this.remaining {
+                        *left = left.saturating_sub(bytes.len() as u64);
+                        let done = *left == 0;
+                        if let Some(telemetry) = &mut this.telemetry {
+                            telemetry.delivery.complete = done;
+                        }
+                        if let Some(log) = &mut this.session_log {
+                            log.guard.1 = done;
+                        }
                     }
                 }
-                Poll::Ready(Some(Ok(bytes)))
+                if this.inner.is_end_stream() {
+                    this.mark_complete();
+                }
+                Poll::Ready(Some(Ok(frame)))
             }
             Poll::Ready(Some(Err(error))) => {
                 if let Some(telemetry) = &this.telemetry {
@@ -170,6 +180,14 @@ impl Stream for ObservedStream {
                 Poll::Ready(Some(Err(error)))
             }
         }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
     }
 }
 
@@ -419,7 +437,7 @@ pub(super) async fn track_public_response(
     let response = next.run(request).await;
     let (parts, body) = response.into_parts();
     let collected = std::mem::take(&mut *hooks.inner.lock());
-    Response::from_parts(parts, ObservedStream::into_body(body, guard, collected))
+    Response::from_parts(parts, ObservedBody::into_body(body, guard, collected))
 }
 
 #[allow(clippy::too_many_lines)]
@@ -552,7 +570,7 @@ pub(super) async fn observe_request(
     let (parts, body) = response.into_parts();
     Response::from_parts(
         parts,
-        ObservedStream::into_body(body, state.process.track_response(), collected),
+        ObservedBody::into_body(body, state.process.track_response(), collected),
     )
 }
 

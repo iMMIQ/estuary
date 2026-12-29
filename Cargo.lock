@@ -527,6 +527,7 @@ dependencies = [
  "flate2",
  "futures-util",
  "http",
+ "http-body",
  "lru",
  "parking_lot",
  "prometheus-client",

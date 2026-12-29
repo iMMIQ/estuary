@@ -1,4 +1,4 @@
-use std::{mem::size_of, num::NonZeroUsize};
+use std::{mem::size_of, num::NonZeroUsize, sync::Arc};
 
 use anyhow::{Context, Result, bail};
 use lru::LruCache;
@@ -8,21 +8,151 @@ use serde_json::{Map, Value as JsonValue};
 
 use crate::{
     node::Node,
-    prefix::{CanonicalObject, has_media},
+    prefix::{CanonicalValue, has_media},
 };
+
+#[cfg(test)]
+use crate::prefix::CanonicalObject;
 
 use super::{
     MAX_MANAGEMENT_BODY_BYTES, MAX_TOKENIZATION_CACHE_BYTES, TOKENIZATION_CACHE_ENTRY_OVERHEAD,
     read_bounded_response,
 };
 
+#[cfg(test)]
 pub(super) struct PreparedTokenization {
     pub(super) path: String,
-    pub(super) payload: Map<String, JsonValue>,
     pub(super) fallback: Option<Map<String, JsonValue>>,
 }
 
+const NON_FALLBACK_CHAT_FIELDS: [&str; 6] = [
+    "tool_choice",
+    "parallel_tool_calls",
+    "reasoning_effort",
+    "response_format",
+    "structured_outputs",
+    "truncate_prompt_tokens",
+];
+
+const LEGACY_CHAT_FIELDS: [&str; 8] = [
+    "tools",
+    "add_generation_prompt",
+    "continue_final_message",
+    "add_special_tokens",
+    "chat_template",
+    "chat_template_kwargs",
+    "media_io_kwargs",
+    "mm_processor_kwargs",
+];
+
+pub(super) fn tokenization_route_and_key<'a>(
+    endpoint: &str,
+    body: &JsonValue,
+    tokenize_path: &'a str,
+    public_model: &str,
+    upstream_model: &str,
+    generation: u64,
+) -> Option<(&'a str, [u8; 32])> {
+    if has_media(body) {
+        return None;
+    }
+    let object = body.as_object()?;
+    let path = if endpoint == "chat/completions" {
+        "/v1/chat/completions/render"
+    } else if endpoint == "completions" {
+        object.get("prompt")?.as_str()?;
+        tokenize_path
+    } else {
+        return None;
+    };
+
+    let mut hasher = blake3::Hasher::new();
+    for value in [path, public_model] {
+        hasher.update(value.as_bytes());
+        hasher.update(&[0]);
+    }
+    hasher.update(&generation.to_le_bytes());
+
+    let model_val = JsonValue::String(upstream_model.to_owned());
+    let false_val = JsonValue::Bool(false);
+    let mut entries: Vec<(&str, &JsonValue)> = if endpoint == "chat/completions" {
+        let mut list = Vec::with_capacity(object.len() + 2);
+        for (k, v) in object {
+            if k != "model" && k != "return_mm_kwargs" {
+                list.push((k.as_str(), v));
+            }
+        }
+        list.push(("model", &model_val));
+        list.push(("return_mm_kwargs", &false_val));
+        list
+    } else {
+        let mut list = Vec::with_capacity(3);
+        list.push(("model", &model_val));
+        list.push(("prompt", object.get("prompt")?));
+        if let Some(v) = object.get("add_special_tokens") {
+            list.push(("add_special_tokens", v));
+        }
+        list
+    };
+    entries.sort_unstable_by_key(|(k, _)| *k);
+    let _ = serde_json::to_writer(&mut hasher, &SortedBorrowedObject(&entries));
+    Some((path, *hasher.finalize().as_bytes()))
+}
+
+struct SortedBorrowedObject<'a>(&'a [(&'a str, &'a JsonValue)]);
+
+impl serde::Serialize for SortedBorrowedObject<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(self.0.len()))?;
+        for &(key, value) in self.0 {
+            map.serialize_entry(key, &CanonicalValue(value))?;
+        }
+        map.end()
+    }
+}
+
+pub(super) fn build_primary_payload(
+    endpoint: &str,
+    body: &JsonValue,
+    upstream_model: &str,
+) -> Option<Map<String, JsonValue>> {
+    let mut payload = if endpoint == "chat/completions" {
+        let mut payload = body.as_object()?.clone();
+        payload.insert("return_mm_kwargs".into(), false.into());
+        payload
+    } else {
+        tokenize_payload(endpoint, body)?
+    };
+    payload.insert(
+        "model".to_owned(),
+        JsonValue::String(upstream_model.to_owned()),
+    );
+    Some(payload)
+}
+
+pub(super) fn build_chat_fallback_payload(
+    endpoint: &str,
+    body: &JsonValue,
+    upstream_model: &str,
+) -> Option<Map<String, JsonValue>> {
+    if endpoint != "chat/completions"
+        || NON_FALLBACK_CHAT_FIELDS
+            .iter()
+            .any(|key| body.get(*key).is_some_and(|value| !value.is_null()))
+    {
+        return None;
+    }
+    let mut fallback = tokenize_payload(endpoint, body)?;
+    fallback.insert(
+        "model".to_owned(),
+        JsonValue::String(upstream_model.to_owned()),
+    );
+    Some(fallback)
+}
+
 /// Prepare the actual Chat or Completions payload once for the selected pool.
+#[cfg(test)]
 pub(super) fn prepare_tokenization(
     endpoint: &str,
     body: &JsonValue,
@@ -33,34 +163,22 @@ pub(super) fn prepare_tokenization(
         return None;
     }
     let fallback = if endpoint == "chat/completions"
-        && ![
-            "tool_choice",
-            "parallel_tool_calls",
-            "reasoning_effort",
-            "response_format",
-            "structured_outputs",
-            "truncate_prompt_tokens",
-        ]
-        .iter()
-        .any(|key| body.get(*key).is_some_and(|value| !value.is_null()))
+        && !NON_FALLBACK_CHAT_FIELDS
+            .iter()
+            .any(|key| body.get(*key).is_some_and(|value| !value.is_null()))
     {
         tokenize_payload(endpoint, body)
     } else {
         None
     };
-    let (path, mut payload) = if endpoint == "chat/completions" {
-        let mut payload = body.as_object()?.clone();
-        payload.insert("return_mm_kwargs".into(), false.into());
-        ("/v1/chat/completions/render".to_owned(), payload)
+    let path = if endpoint == "chat/completions" {
+        body.as_object()?;
+        "/v1/chat/completions/render".to_owned()
     } else {
-        (tokenize_path.to_owned(), tokenize_payload(endpoint, body)?)
+        tokenize_payload(endpoint, body)?;
+        tokenize_path.to_owned()
     };
-    payload.remove("model");
-    Some(PreparedTokenization {
-        path,
-        payload,
-        fallback,
-    })
+    Some(PreparedTokenization { path, fallback })
 }
 
 pub(super) fn tokenize_payload(endpoint: &str, body: &JsonValue) -> Option<Map<String, JsonValue>> {
@@ -75,16 +193,7 @@ pub(super) fn tokenize_payload(endpoint: &str, body: &JsonValue) -> Option<Map<S
                 return None;
             }
             payload.insert("messages".to_owned(), object.get("messages")?.clone());
-            for key in [
-                "tools",
-                "add_generation_prompt",
-                "continue_final_message",
-                "add_special_tokens",
-                "chat_template",
-                "chat_template_kwargs",
-                "media_io_kwargs",
-                "mm_processor_kwargs",
-            ] {
+            for key in LEGACY_CHAT_FIELDS {
                 if let Some(value) = object.get(key) {
                     payload.insert(key.to_owned(), value.clone());
                 }
@@ -121,14 +230,17 @@ struct TokenizeResponse {
 pub(super) async fn request_tokenization(
     client: &Client,
     node: &Node,
+    endpoint: &str,
     path: &str,
-    payload: Map<String, JsonValue>,
-    fallback: Option<Map<String, JsonValue>>,
-) -> Result<Vec<u64>> {
+    body: &JsonValue,
+    upstream_model: &str,
+) -> Result<Arc<[u64]>> {
+    let payload = build_primary_payload(endpoint, body, upstream_model)
+        .ok_or_else(|| anyhow::anyhow!("unsupported tokenization payload"))?;
     let mut response = send_tokenization(client, node, path, &payload).await?;
-    // Retry the representable Chat prompt through /tokenize on the same node.
+    // Lazily build legacy `/tokenize` payload only if `/render` is unavailable.
     if matches!(response.status().as_u16(), 403 | 404 | 405 | 501)
-        && let Some(fallback) = fallback
+        && let Some(fallback) = build_chat_fallback_payload(endpoint, body, upstream_model)
     {
         response =
             send_tokenization(client, node, &node.provider().tokenize_path, &fallback).await?;
@@ -146,7 +258,7 @@ pub(super) async fn request_tokenization(
     if response.tokens.is_empty() {
         bail!("tokenization returned no tokens");
     }
-    Ok(response.tokens)
+    Ok(response.tokens.into())
 }
 
 async fn send_tokenization(
@@ -162,6 +274,7 @@ async fn send_tokenization(
         .await?)
 }
 
+#[cfg(test)]
 pub(super) fn tokenization_key(
     endpoint: &str,
     public_model: &str,
@@ -180,7 +293,7 @@ pub(super) fn tokenization_key(
 
 #[derive(Debug)]
 pub(super) struct TokenizationCache {
-    pub(super) values: LruCache<[u8; 32], (Vec<u64>, usize)>,
+    pub(super) values: LruCache<[u8; 32], (Arc<[u64]>, usize)>,
     pub(super) used_bytes: usize,
     pub(super) max_bytes: usize,
 }
@@ -205,13 +318,13 @@ impl TokenizationCache {
         }
     }
 
-    pub(super) fn get(&mut self, key: &[u8; 32]) -> Option<Vec<u64>> {
-        self.values.get(key).map(|(tokens, _)| tokens.clone())
+    pub(super) fn get(&mut self, key: &[u8; 32]) -> Option<Arc<[u64]>> {
+        self.values.get(key).map(|(tokens, _)| Arc::clone(tokens))
     }
 
-    pub(super) fn insert(&mut self, key: [u8; 32], tokens: Vec<u64>) {
+    pub(super) fn insert(&mut self, key: [u8; 32], tokens: Arc<[u64]>) {
         let bytes = TOKENIZATION_CACHE_ENTRY_OVERHEAD
-            .saturating_add(tokens.capacity().saturating_mul(size_of::<u64>()));
+            .saturating_add(tokens.len().saturating_mul(size_of::<u64>()));
         if let Some((_, previous_bytes)) = self.values.pop(&key) {
             self.used_bytes = self.used_bytes.saturating_sub(previous_bytes);
         }

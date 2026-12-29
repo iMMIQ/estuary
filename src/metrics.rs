@@ -4,7 +4,7 @@ use std::{
 };
 
 use anyhow::Result;
-use parking_lot::Mutex;
+use parking_lot::RwLock;
 use prometheus_client::{
     encoding::{EncodeLabelSet, text::encode},
     metrics::{
@@ -107,9 +107,9 @@ pub struct Metrics {
     session_log_write_errors: Counter,
     session_log_committed: Counter,
     session_log_last_commit_timestamp_ms: Gauge,
-    node_labels: Mutex<HashSet<NodeLabels>>,
-    attempt_labels: Mutex<HashSet<AttemptLabels>>,
-    retry_labels: Mutex<HashSet<AttemptLabels>>,
+    node_labels: RwLock<HashSet<NodeLabels>>,
+    attempt_labels: RwLock<HashSet<AttemptLabels>>,
+    retry_labels: RwLock<HashSet<AttemptLabels>>,
 }
 
 fn sync_counter(counter: &Counter, target: u64) {
@@ -501,10 +501,16 @@ impl Metrics {
             session_log_write_errors,
             session_log_committed,
             session_log_last_commit_timestamp_ms,
-            node_labels: Mutex::new(HashSet::new()),
-            attempt_labels: Mutex::new(HashSet::new()),
-            retry_labels: Mutex::new(HashSet::new()),
+            node_labels: RwLock::new(HashSet::new()),
+            attempt_labels: RwLock::new(HashSet::new()),
+            retry_labels: RwLock::new(HashSet::new()),
         })
+    }
+
+    fn record_label<T: Eq + std::hash::Hash + Clone>(set: &RwLock<HashSet<T>>, labels: &T) {
+        if !set.read().contains(labels) {
+            set.write().insert(labels.clone());
+        }
     }
 
     pub fn request(&self, endpoint: &str, status: u16) {
@@ -521,7 +527,7 @@ impl Metrics {
             node: node.to_owned(),
             outcome: outcome.to_owned(),
         };
-        self.attempt_labels.lock().insert(labels.clone());
+        Self::record_label(&self.attempt_labels, &labels);
         self.attempts.get_or_create(&labels).inc();
     }
 
@@ -530,7 +536,7 @@ impl Metrics {
             node: node.to_owned(),
             outcome: reason.to_owned(),
         };
-        self.retry_labels.lock().insert(labels.clone());
+        Self::record_label(&self.retry_labels, &labels);
         self.retries.get_or_create(&labels).inc();
     }
 
@@ -547,7 +553,7 @@ impl Metrics {
         let labels = NodeLabels {
             node: node.to_owned(),
         };
-        self.node_labels.lock().insert(labels.clone());
+        Self::record_label(&self.node_labels, &labels);
         self.stream_cancellations.get_or_create(&labels).inc();
     }
 
@@ -555,7 +561,7 @@ impl Metrics {
         let labels = NodeLabels {
             node: node.to_owned(),
         };
-        self.node_labels.lock().insert(labels.clone());
+        Self::record_label(&self.node_labels, &labels);
         self.stream_errors.get_or_create(&labels).inc();
     }
 
@@ -631,7 +637,7 @@ impl Metrics {
     }
 
     pub fn remove_node(&self, node: &str) {
-        self.node_labels.lock().retain(|labels| {
+        self.node_labels.write().retain(|labels| {
             if labels.node == node {
                 self.remove_node_series(labels);
                 false
@@ -639,7 +645,7 @@ impl Metrics {
                 true
             }
         });
-        self.attempt_labels.lock().retain(|labels| {
+        self.attempt_labels.write().retain(|labels| {
             if labels.node == node {
                 self.attempts.remove(labels);
                 false
@@ -647,7 +653,7 @@ impl Metrics {
                 true
             }
         });
-        self.retry_labels.lock().retain(|labels| {
+        self.retry_labels.write().retain(|labels| {
             if labels.node == node {
                 self.retries.remove(labels);
                 false
@@ -668,7 +674,7 @@ impl Metrics {
             let labels = NodeLabels {
                 node: node.id().to_owned(),
             };
-            self.node_labels.lock().insert(labels.clone());
+            Self::record_label(&self.node_labels, &labels);
             self.node_active
                 .get_or_create(&labels)
                 .set(to_i64(node.active()));
@@ -785,7 +791,7 @@ impl Metrics {
     }
 
     fn prune_removed_nodes(&self, current_nodes: &HashSet<String>) {
-        self.node_labels.lock().retain(|labels| {
+        self.node_labels.write().retain(|labels| {
             if current_nodes.contains(&labels.node) {
                 true
             } else {
@@ -793,7 +799,7 @@ impl Metrics {
                 false
             }
         });
-        self.attempt_labels.lock().retain(|labels| {
+        self.attempt_labels.write().retain(|labels| {
             if current_nodes.contains(&labels.node) {
                 true
             } else {
@@ -801,7 +807,7 @@ impl Metrics {
                 false
             }
         });
-        self.retry_labels.lock().retain(|labels| {
+        self.retry_labels.write().retain(|labels| {
             if current_nodes.contains(&labels.node) {
                 true
             } else {

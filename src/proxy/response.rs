@@ -1,5 +1,4 @@
 use std::{
-    io,
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
@@ -7,12 +6,13 @@ use std::{
 };
 
 use axum::{
-    body::{Body, HttpBody as _},
+    body::Body,
     http::StatusCode,
     response::{IntoResponse, Response},
 };
 use bytes::{Bytes, BytesMut};
 use futures_util::{Stream, StreamExt};
+use http_body::{Body as HttpBodyTrait, Frame, SizeHint};
 use serde_json::{Value, json};
 
 use crate::{
@@ -101,6 +101,7 @@ pub(super) async fn buffered_success_response(
             usage,
             provider_timings.mean_itl_seconds(),
             ctx.lease.generations(),
+            None,
         );
     }
     if let Some(log) = log_attempt.as_mut() {
@@ -312,8 +313,30 @@ pub(super) struct BodyReadLimits {
 }
 
 pub(super) async fn read_body_stream<S, E>(
+    stream: S,
+    limits: BodyReadLimits,
+    on_timeout: impl Fn() -> GatewayError,
+    on_read_error: impl Fn() -> GatewayError,
+    on_too_large: impl Fn() -> GatewayError,
+) -> Result<Bytes, GatewayError>
+where
+    S: Stream<Item = Result<Bytes, E>> + Unpin,
+{
+    read_body_stream_reserved(
+        stream,
+        limits,
+        None,
+        on_timeout,
+        on_read_error,
+        on_too_large,
+    )
+    .await
+}
+
+async fn read_body_stream_reserved<S, E>(
     mut stream: S,
     limits: BodyReadLimits,
+    mut reservation: Option<&mut ResponseBufferReservation>,
     on_timeout: impl Fn() -> GatewayError,
     on_read_error: impl Fn() -> GatewayError,
     on_too_large: impl Fn() -> GatewayError,
@@ -336,8 +359,14 @@ where
             break;
         };
         let bytes = item.map_err(|_| on_read_error())?;
-        if output.len().saturating_add(bytes.len()) > limits.limit {
+        let next_len = output.len().saturating_add(bytes.len());
+        if next_len > limits.limit {
             return Err(on_too_large());
+        }
+        if let Some(reservation) = reservation.as_deref_mut()
+            && next_len > reservation.reserved_bytes()
+        {
+            reservation.ensure_capacity(next_len, limits.limit).await;
         }
         output.push(bytes, limits.length_hint);
     }
@@ -351,15 +380,16 @@ pub(super) async fn read_limited(
     stream_idle_timeout: Duration,
     upstream_body_timeout: Duration,
 ) -> Result<BufferedUpstreamBody, GatewayError> {
-    let length_hint = response.content_length();
-    if length_hint.is_some_and(|length| length > limit as u64) {
+    let raw_length = response.content_length();
+    if raw_length.is_some_and(|length| length > limit as u64) {
         return Err(GatewayError::InvalidUpstreamResponse);
     }
-    let length_hint = length_hint
-        .and_then(|length| usize::try_from(length).ok())
-        .unwrap_or_default();
-    let reservation = response_buffer.reserve(limit).await;
-    let bytes = read_body_stream(
+    let exact_length = raw_length.and_then(|length| usize::try_from(length).ok());
+    let length_hint = exact_length.unwrap_or_default();
+    let mut reservation = response_buffer
+        .reserve_for_response(exact_length, limit)
+        .await;
+    let bytes = read_body_stream_reserved(
         response.bytes_stream(),
         BodyReadLimits {
             limit,
@@ -367,6 +397,7 @@ pub(super) async fn read_limited(
             idle_timeout: stream_idle_timeout,
             total_timeout: upstream_body_timeout,
         },
+        Some(&mut reservation),
         || GatewayError::InvalidUpstreamResponse,
         || GatewayError::InvalidUpstreamResponse,
         || GatewayError::InvalidUpstreamResponse,
@@ -375,22 +406,60 @@ pub(super) async fn read_limited(
     Ok(BufferedUpstreamBody { bytes, reservation })
 }
 
-struct HeldStream<S> {
-    inner: S,
+struct BudgetedBytesBody {
+    bytes: Option<Bytes>,
     _reservation: ResponseBufferReservation,
 }
 
-impl<S: Stream + Unpin> Stream for HeldStream<S> {
-    type Item = S::Item;
+impl HttpBodyTrait for BudgetedBytesBody {
+    type Data = Bytes;
+    type Error = std::convert::Infallible;
 
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        Pin::new(&mut self.get_mut().inner).poll_next(cx)
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        Poll::Ready(self.bytes.take().map(|bytes| Ok(Frame::data(bytes))))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.bytes.as_ref().is_none_or(Bytes::is_empty)
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        SizeHint::with_exact(self.bytes.as_ref().map_or(0, |b| b.len() as u64))
+    }
+}
+
+struct HeldBody {
+    inner: Body,
+    _reservation: ResponseBufferReservation,
+}
+
+impl HttpBodyTrait for HeldBody {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        Pin::new(&mut self.inner).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
     }
 }
 
 pub(super) fn budgeted_body(body: Bytes, reservation: ResponseBufferReservation) -> Body {
-    Body::from_stream(HeldStream {
-        inner: futures_util::stream::once(std::future::ready(Ok::<Bytes, io::Error>(body))),
+    let bytes = (!body.is_empty()).then_some(body);
+    Body::new(BudgetedBytesBody {
+        bytes,
         _reservation: reservation,
     })
 }
@@ -400,8 +469,8 @@ pub(super) fn hold_response_buffer(
     reservation: ResponseBufferReservation,
 ) -> Response {
     let body = std::mem::replace(response.body_mut(), Body::empty());
-    *response.body_mut() = Body::from_stream(HeldStream {
-        inner: body.into_data_stream(),
+    *response.body_mut() = Body::new(HeldBody {
+        inner: body,
         _reservation: reservation,
     });
     response
@@ -409,6 +478,8 @@ pub(super) fn hold_response_buffer(
 
 #[cfg(test)]
 mod tests {
+    use std::io;
+
     use futures_util::stream;
 
     use crate::metrics::Metrics;

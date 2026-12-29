@@ -1,19 +1,16 @@
 use std::{
     cmp::Ordering,
-    collections::HashSet,
-    future::Future,
-    pin::Pin,
+    collections::{HashSet, VecDeque},
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering as AtomicOrdering},
+        atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering},
     },
     time::Duration,
 };
 
-use futures_util::{StreamExt, stream::FuturesUnordered};
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use tokio::{
-    sync::{Notify, OwnedSemaphorePermit, Semaphore},
+    sync::{Notify, OwnedSemaphorePermit, Semaphore, oneshot},
     time::Instant,
 };
 
@@ -21,12 +18,23 @@ use crate::{
     config::RoutingConfig,
     error::GatewayError,
     kv_cache::ExactCacheDirectory,
-    node::{HealthState, LifecycleState, Node, NodeLease, NodeReservation},
+    node::{HealthState, LifecycleState, Node, NodeLease, NodeReservation, NodeSchedulingSnapshot},
     prefix::{PrefixDirectory, PrefixInput, PrefixMatch},
+    time::Instant as SimInstant,
 };
 
 mod physics;
 use physics::{HotPrefixPlanner, InFlightPrefixTracker, apply_psks_scoring};
+
+/// Maximum number of leading eligible waiters inspected when matching a freed
+/// node slot under saturation.
+const QUEUE_WINDOW_MAX_CANDIDATES: usize = 12;
+/// Maximum enqueue-time lag behind the oldest eligible waiter allowed to
+/// compete for a cache/load-matched slot, strictly bounding reordering delay.
+const QUEUE_WINDOW_MAX_LAG_MS: u64 = 250;
+/// Hard anti-starvation cap: once the oldest eligible waiter has been passed
+/// over this many times, it wins the next freed eligible slot unconditionally.
+const QUEUE_MAX_SKIPS: usize = 4;
 
 #[derive(Debug)]
 pub struct Selection {
@@ -40,9 +48,9 @@ pub struct Selection {
 
 #[derive(Debug)]
 struct Candidate {
-    node_instance_id: u64,
     node: Arc<Node>,
     upstream_model: Option<String>,
+    snapshot: NodeSchedulingSnapshot,
     prefix_match_chars: usize,
     prefix_match_tokens: usize,
     prefill_tokens: usize,
@@ -71,17 +79,329 @@ impl Candidate {
     }
 }
 
-type PendingAcquisition =
-    Pin<Box<dyn Future<Output = (Candidate, Option<NodeReservation>)> + Send + 'static>>;
+struct QueuedWaiter {
+    id: u64,
+    model: Option<String>,
+    prefix_input: PrefixInput,
+    excluded: HashSet<String>,
+    enqueued_at: SimInstant,
+    skips: usize,
+    sender: Option<oneshot::Sender<(Candidate, NodeReservation)>>,
+}
+
+#[derive(Debug)]
+struct WaiterDispatcher {
+    nodes: Arc<RwLock<Vec<Arc<Node>>>>,
+    prefix: Arc<PrefixDirectory>,
+    exact_cache: Arc<ExactCacheDirectory>,
+    config: RoutingConfig,
+    queued_requests: Arc<AtomicUsize>,
+    waiters: Mutex<VecDeque<QueuedWaiter>>,
+    next_waiter_id: AtomicU64,
+}
+
+impl std::fmt::Debug for QueuedWaiter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QueuedWaiter")
+            .field("id", &self.id)
+            .field("model", &self.model)
+            .field("skips", &self.skips)
+            .finish_non_exhaustive()
+    }
+}
+
+impl WaiterDispatcher {
+    fn has_waiters_for_model(&self, model: Option<&str>, excluded: &HashSet<String>) -> bool {
+        if self.queued_requests.load(AtomicOrdering::Acquire) == 0 {
+            return false;
+        }
+        let waiters = self.waiters.lock();
+        waiters.iter().any(|waiter| {
+            waiter.model.as_deref() == model
+                && (waiter.excluded.is_empty() || waiter.excluded == *excluded)
+        })
+    }
+
+    fn enqueue(
+        &self,
+        model: Option<&str>,
+        prefix_input: PrefixInput,
+        excluded: &HashSet<String>,
+    ) -> (u64, oneshot::Receiver<(Candidate, NodeReservation)>) {
+        let (tx, rx) = oneshot::channel();
+        let id = self.next_waiter_id.fetch_add(1, AtomicOrdering::Relaxed);
+        let waiter = QueuedWaiter {
+            id,
+            model: model.map(str::to_owned),
+            prefix_input,
+            excluded: excluded.clone(),
+            enqueued_at: SimInstant::now(),
+            skips: 0,
+            sender: Some(tx),
+        };
+        self.waiters.lock().push_back(waiter);
+        (id, rx)
+    }
+
+    fn remove(&self, waiter_id: u64) {
+        let mut waiters = self.waiters.lock();
+        if let Some(pos) = waiters.iter().position(|w| w.id == waiter_id) {
+            waiters.remove(pos);
+        }
+    }
+
+    fn dispatch_for_node_id(&self, node_id: &str) {
+        if self.queued_requests.load(AtomicOrdering::Acquire) == 0 {
+            return;
+        }
+        let node = {
+            let nodes = self.nodes.read();
+            nodes.iter().find(|n| n.id() == node_id).cloned()
+        };
+        if let Some(node) = node {
+            self.dispatch_for_node(&node);
+        }
+    }
+
+    fn dispatch_all_available(&self) {
+        if self.queued_requests.load(AtomicOrdering::Acquire) == 0 {
+            return;
+        }
+        let nodes = self.nodes.read().clone();
+        for node in &nodes {
+            if self.queued_requests.load(AtomicOrdering::Acquire) == 0 {
+                break;
+            }
+            if node.available_permits() > 0 && node.is_routable() {
+                self.dispatch_for_node(node);
+            }
+        }
+    }
+
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    fn dispatch_for_node(&self, node: &Arc<Node>) {
+        if self.queued_requests.load(AtomicOrdering::Acquire) == 0 {
+            return;
+        }
+        let stale_after = Duration::from_millis(self.config.request_stats_stale_ms);
+        loop {
+            if self.queued_requests.load(AtomicOrdering::Acquire) == 0
+                || node.is_retired()
+                || !node.is_routable()
+                || node.available_permits() == 0
+            {
+                return;
+            }
+            let snap = node.scheduling_snapshot(stale_after);
+            if snap
+                .vllm
+                .is_some_and(|pressure| pressure.waiting >= node.provider().waiting_threshold)
+            {
+                return;
+            }
+            let has_eligible = {
+                let waiters = self.waiters.lock();
+                waiters.iter().any(|w| {
+                    !w.excluded.contains(node.id())
+                        && node.upstream_model(w.model.as_deref()).is_some()
+                })
+            };
+            if !has_eligible {
+                return;
+            }
+            let Some(mut reservation) = node.try_reserve() else {
+                return;
+            };
+
+            let picked = {
+                let mut waiters = self.waiters.lock();
+                self.pop_best_for_node_locked(&mut waiters, node, &snap)
+            };
+            let Some((tx, candidate)) = picked else {
+                reservation.suppress_release_hook();
+                drop(reservation);
+                return;
+            };
+            if let Err((_, mut failed_res)) = tx.send((candidate, reservation)) {
+                // Waiter was cancelled before receiving the reservation; release
+                // permit without recursive re-entry and loop to match next waiter.
+                failed_res.suppress_release_hook();
+                drop(failed_res);
+                continue;
+            }
+            // If node still has spare permits (e.g., resized up or circuit closed),
+            // continue filling them; otherwise exit cleanly.
+            if node.available_permits() == 0 {
+                return;
+            }
+        }
+    }
+
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::too_many_lines
+    )]
+    fn pop_best_for_node_locked(
+        &self,
+        waiters: &mut VecDeque<QueuedWaiter>,
+        node: &Arc<Node>,
+        snap: &NodeSchedulingSnapshot,
+    ) -> Option<(oneshot::Sender<(Candidate, NodeReservation)>, Candidate)> {
+        let mut eligible_indices = Vec::new();
+        let mut oldest_at: Option<SimInstant> = None;
+        let max_lag = Duration::from_millis(QUEUE_WINDOW_MAX_LAG_MS);
+
+        for (idx, waiter) in waiters.iter().enumerate() {
+            if waiter.excluded.contains(node.id()) {
+                continue;
+            }
+            if node.upstream_model(waiter.model.as_deref()).is_none() {
+                continue;
+            }
+            let oldest = *oldest_at.get_or_insert(waiter.enqueued_at);
+            if !eligible_indices.is_empty()
+                && (!self.config.adaptive_physics
+                    || eligible_indices.len() >= QUEUE_WINDOW_MAX_CANDIDATES
+                    || waiter.enqueued_at.saturating_duration_since(oldest) > max_lag)
+            {
+                break;
+            }
+            eligible_indices.push(idx);
+            if !self.config.adaptive_physics {
+                break;
+            }
+        }
+        if eligible_indices.is_empty() {
+            return None;
+        }
+
+        let oldest_idx = eligible_indices[0];
+        let force_oldest =
+            !self.config.adaptive_physics || waiters[oldest_idx].skips >= QUEUE_MAX_SKIPS;
+        let oldest_at = waiters[oldest_idx].enqueued_at;
+        let cap = node.max_concurrency().max(1) as f64;
+        let active = snap.scheduling_load as f64;
+        let normalized_load = ((active + 1.0) / cap) / node.weight();
+        let decode_ratio = (snap.workload.decoding_requests as f64 / cap).clamp(0.0, 1.5);
+        let fleet_output = snap.physics.typical_output_tokens.unwrap_or(256);
+
+        let score_waiter = |waiter: &QueuedWaiter| -> (f64, usize, usize, usize) {
+            let input_tokens = waiter.prefix_input.input_tokens();
+            let mut match_tokens = 0usize;
+            let mut match_chars = 0usize;
+            let mut raw_cached = 0.0_f64;
+
+            if self.config.prefix.enabled {
+                if let Some(tokens) = waiter.prefix_input.token_ids()
+                    && waiter.prefix_input.tokens_apply_to_node(node.id())
+                    && let Some(matched) = self.exact_cache.match_node(node.id(), tokens)
+                {
+                    match_tokens = matched;
+                    raw_cached = matched.min(input_tokens) as f64;
+                } else if let Some((matched, input_chars)) =
+                    self.prefix.match_node(node.id(), &waiter.prefix_input)
+                {
+                    let ratio = if input_chars == 0 {
+                        0.0
+                    } else {
+                        matched.chars as f64 / input_chars as f64
+                    };
+                    if ratio > self.config.prefix.cache_threshold {
+                        match_chars = matched.chars;
+                        let confidence = 0.5
+                            * (-matched.age_seconds * 1_000.0
+                                / self.config.prefix.approximate_half_life_ms.max(1) as f64)
+                                .exp2();
+                        raw_cached =
+                            waiter.prefix_input.affinity_tokens() as f64 * ratio * confidence;
+                    }
+                }
+            }
+
+            let uncached =
+                input_tokens.saturating_sub((raw_cached.floor() as usize).min(input_tokens));
+            // Lower score wins: favor high KV hits (small uncached prefill),
+            // avoid dropping giant prefills onto decode-heavy nodes, and apply
+            // linear lag penalty so younger waiters must bring meaningful savings
+            // to overtake older waiters.
+            let prefill_cost = (uncached as f64) / (self.config.prefill_token_scale.max(1) as f64);
+            let decode_interference = if snap.workload.decoding_requests >= 4 && uncached >= 2_048 {
+                0.35 * decode_ratio * (uncached as f64 / 4_096.0)
+            } else {
+                0.0
+            };
+            let lag_secs = waiter
+                .enqueued_at
+                .saturating_duration_since(oldest_at)
+                .as_secs_f64();
+            let lag_penalty = lag_secs * 2.0;
+            let score = prefill_cost + decode_interference + lag_penalty;
+            (score, uncached, match_tokens, match_chars)
+        };
+
+        let (chosen_idx, chosen_score, uncached, match_tokens, match_chars) = if force_oldest {
+            let (score, uncached, mt, mc) = score_waiter(&waiters[oldest_idx]);
+            (oldest_idx, score, uncached, mt, mc)
+        } else {
+            let mut best = None;
+            for &idx in &eligible_indices {
+                let (score, uncached, mt, mc) = score_waiter(&waiters[idx]);
+                let replace = match best {
+                    None => true,
+                    Some((_, best_score, _, _, _)) => score + 0.02 < best_score,
+                };
+                if replace {
+                    best = Some((idx, score, uncached, mt, mc));
+                }
+            }
+            best.expect("eligible_indices is non-empty")
+        };
+
+        for &idx in &eligible_indices {
+            if idx < chosen_idx {
+                waiters[idx].skips = waiters[idx].skips.saturating_add(1);
+            }
+        }
+
+        let mut waiter = waiters.remove(chosen_idx)?;
+        let tx = waiter.sender.take()?;
+        let upstream_model = node.upstream_model(waiter.model.as_deref())?;
+        let candidate = Candidate {
+            node: Arc::clone(node),
+            upstream_model,
+            snapshot: *snap,
+            prefix_match_chars: match_chars,
+            prefix_match_tokens: match_tokens,
+            prefill_tokens: uncached,
+            decode_tokens: waiter.prefix_input.output_tokens(fleet_output),
+            normalized_load,
+            score: chosen_score,
+        };
+        Some((tx, candidate))
+    }
+}
+
+struct WaiterGuard {
+    dispatcher: Arc<WaiterDispatcher>,
+    waiter_id: u64,
+}
+
+impl Drop for WaiterGuard {
+    fn drop(&mut self) {
+        self.dispatcher.remove(self.waiter_id);
+    }
+}
 
 #[derive(Debug)]
 pub struct Scheduler {
-    nodes: RwLock<Vec<Arc<Node>>>,
+    nodes: Arc<RwLock<Vec<Arc<Node>>>>,
     config: RoutingConfig,
     prefix: Arc<PrefixDirectory>,
     exact_cache: Arc<ExactCacheDirectory>,
     hot_prefixes: HotPrefixPlanner,
     in_flight_prefixes: InFlightPrefixTracker,
+    dispatcher: Arc<WaiterDispatcher>,
     notify: Arc<Notify>,
     idle_notify: Arc<Notify>,
     queue_slots: Arc<Semaphore>,
@@ -172,24 +492,41 @@ impl Scheduler {
         let prefix = Arc::new(PrefixDirectory::new(&config.prefix));
         let exact_cache = Arc::new(ExactCacheDirectory::default());
         let notify = Arc::new(Notify::new());
-        for node in &nodes {
-            node.bind_scheduler_policy(Arc::clone(&notify), config.request_stats_stale_ms);
+        let queued_requests = Arc::new(AtomicUsize::new(0));
+        let shared_nodes = Arc::new(RwLock::new(nodes));
+        let dispatcher = Arc::new(WaiterDispatcher {
+            nodes: Arc::clone(&shared_nodes),
+            prefix: Arc::clone(&prefix),
+            exact_cache: Arc::clone(&exact_cache),
+            config: config.clone(),
+            queued_requests: Arc::clone(&queued_requests),
+            waiters: Mutex::new(VecDeque::new()),
+            next_waiter_id: AtomicU64::new(1),
+        });
+        let release_hook = make_release_hook(&dispatcher);
+        for node in shared_nodes.read().iter() {
+            node.bind_scheduler_policy(
+                Arc::clone(&notify),
+                config.request_stats_stale_ms,
+                Some(Arc::clone(&release_hook)),
+            );
             configure_exact_cache(&exact_cache, node);
         }
         let queue_max_requests = config.queue_max_requests;
         let queue_max_kib = config.queue_max_bytes.div_ceil(1024).min(u32::MAX as usize);
         Self {
-            nodes: RwLock::new(nodes),
+            nodes: shared_nodes,
             config,
             prefix,
             exact_cache,
             hot_prefixes: HotPrefixPlanner::default(),
             in_flight_prefixes: InFlightPrefixTracker::default(),
+            dispatcher,
             notify,
             idle_notify: Arc::new(Notify::new()),
             queue_slots: Arc::new(Semaphore::new(queue_max_requests)),
             queue_kib: Arc::new(Semaphore::new(queue_max_kib)),
-            queued_requests: Arc::new(AtomicUsize::new(0)),
+            queued_requests,
             queued_bytes: Arc::new(AtomicUsize::new(0)),
             admission_waiters: Arc::new(AtomicUsize::new(0)),
             tie_breaker: AtomicUsize::new(0),
@@ -224,23 +561,37 @@ impl Scheduler {
     /// or when the cluster is already saturated/queueing so burst traffic does
     /// not pay synchronous HTTP RTTs for marginal cache savings.
     pub fn should_remote_tokenize(&self, input: &PrefixInput) -> bool {
-        if !self.approximate_prefix_worth_tokenizing(input) {
-            return false;
+        self.should_remote_tokenize_with_match(input).0
+    }
+
+    pub(crate) fn should_remote_tokenize_with_match(
+        &self,
+        input: &PrefixInput,
+    ) -> (bool, PrefixMatch) {
+        if !self.config.prefix.enabled {
+            return (false, PrefixMatch::default());
+        }
+        let matched = self.prefix.best_match(input);
+        let worth = matched.input_chars > 0
+            && matched.matched_chars as f64 / matched.input_chars as f64
+                > self.config.prefix.cache_threshold;
+        if !worth {
+            return (false, matched);
         }
         if !self.config.adaptive_physics {
-            return true;
+            return (true, matched);
         }
         let tokens = input.input_tokens();
         if tokens < 512 {
-            return false;
+            return (false, matched);
         }
         // Large prompts (>= 1536 tokens) yield huge prefill savings (100-500ms+)
         // that far outweigh a 4ms remote `/render` RTT even under saturation.
         if tokens >= 1_536 {
-            return true;
+            return (true, matched);
         }
         if self.queued_requests.load(AtomicOrdering::Relaxed) > 0 {
-            return false;
+            return (false, matched);
         }
         let nodes = self.nodes.read();
         let mut routable = 0usize;
@@ -253,7 +604,10 @@ impl Scheduler {
             let cap = node.max_concurrency().max(1) as f64;
             load_sum += (node.scheduling_load() as f64 / cap).clamp(0.0, 2.0);
         }
-        !(routable > 0 && load_sum / routable as f64 >= 0.85)
+        (
+            !(routable > 0 && load_sum / routable as f64 >= 0.85),
+            matched,
+        )
     }
 
     fn record_dispatch_signals(&self, candidate: &Candidate, prefix_input: &PrefixInput) {
@@ -268,10 +622,9 @@ impl Scheduler {
             return;
         }
         let _ = self.hot_prefixes.observe(hot_fp);
-        let stale_after = Duration::from_millis(self.config.request_stats_stale_ms);
         let p_rate = candidate
-            .node
-            .physics_stats(stale_after)
+            .snapshot
+            .physics
             .prefill_ms_per_token
             .unwrap_or(0.08);
         let est_prefill_ms = (candidate.prefill_tokens as f64) * p_rate;
@@ -295,7 +648,26 @@ impl Scheduler {
         excluded: &HashSet<String>,
         body_bytes: usize,
     ) -> Result<Selection, GatewayError> {
-        if let Some(selection) = self.try_acquire(model, &prefix_input, excluded)? {
+        self.acquire_with_prefix_match(model, prefix_input, None, excluded, body_bytes)
+            .await
+    }
+
+    pub(crate) async fn acquire_with_prefix_match(
+        &self,
+        model: Option<&str>,
+        prefix_input: PrefixInput,
+        precomputed_prefix_match: Option<&PrefixMatch>,
+        excluded: &HashSet<String>,
+        body_bytes: usize,
+    ) -> Result<Selection, GatewayError> {
+        // Fast path: only bypass queueing when no older waiter is already queued
+        // for this model (preventing newcomer starvation while preserving full
+        // independence across unrelated model pools).
+        if self.dispatcher.has_waiters_for_model(model, excluded) {
+            self.validate_routable_model(model, excluded)?;
+        } else if let Some(selection) =
+            self.try_acquire(model, &prefix_input, precomputed_prefix_match, excluded)?
+        {
             return Ok(selection);
         }
 
@@ -305,63 +677,113 @@ impl Scheduler {
             Arc::clone(&self.queued_bytes),
             rounded_bytes,
         );
-        let mut registered = HashSet::new();
-        let mut acquisitions = FuturesUnordered::<PendingAcquisition>::new();
+
         loop {
             let state_changed = self.notify.notified();
             tokio::pin!(state_changed);
             state_changed.as_mut().enable();
 
-            for candidate in self.ranked_candidates(model, &prefix_input, excluded)? {
-                if registered.insert(candidate.node_instance_id) {
-                    acquisitions.push(Box::pin(async move {
-                        let reservation = Arc::clone(&candidate.node).reserve().await;
-                        (candidate, reservation)
-                    }));
-                }
-            }
-
-            let next_wakeup = self.next_state_wakeup(model, excluded);
-            let timed_wakeup = async {
-                if let Some(deadline) = next_wakeup {
-                    let remaining = deadline
-                        .saturating_duration_since(crate::time::Instant::now())
-                        .max(Duration::from_millis(1));
-                    tokio::time::sleep(remaining).await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
+            let (waiter_id, mut rx) =
+                self.dispatcher
+                    .enqueue(model, prefix_input.clone(), excluded);
+            let guard = WaiterGuard {
+                dispatcher: Arc::clone(&self.dispatcher),
+                waiter_id,
             };
-            tokio::pin!(timed_wakeup);
 
-            tokio::select! {
-                biased;
-                acquired = acquisitions.next(), if !acquisitions.is_empty() => {
-                    let Some((candidate, reservation)) = acquired else {
-                        unreachable!("a guarded acquisition set is not empty");
-                    };
-                    registered.remove(&candidate.node_instance_id);
-                    let Some(reservation) = reservation else {
-                        continue;
-                    };
-                    let refreshed = self
-                        .ranked_candidates(model, &prefix_input, excluded)?
-                        .into_iter()
-                        .find(|item| item.node_instance_id == candidate.node_instance_id);
-                    let Some(candidate) = refreshed else {
-                        drop(reservation);
-                        continue;
-                    };
-                    let Some(lease) = reservation.try_commit(Arc::clone(&self.idle_notify)) else {
-                        continue;
-                    };
-                    self.record_dispatch_signals(&candidate, &prefix_input);
-                    return Ok(candidate.into_selection(lease, &prefix_input));
+            // Trigger immediate dispatch in case a permit became free right
+            // between `try_acquire` and `enqueue`.
+            self.dispatcher.dispatch_all_available();
+
+            loop {
+                let next_wakeup = self.next_state_wakeup(model, excluded);
+                let timed_wakeup = async {
+                    if let Some(deadline) = next_wakeup {
+                        let remaining = deadline
+                            .saturating_duration_since(crate::time::Instant::now())
+                            .max(Duration::from_millis(1));
+                        tokio::time::sleep(remaining).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                };
+                tokio::pin!(timed_wakeup);
+
+                tokio::select! {
+                    biased;
+                    assigned = &mut rx => {
+                        drop(guard);
+                        let Ok((candidate, reservation)) = assigned else {
+                            break;
+                        };
+                        let Some(lease) = reservation.try_commit(Arc::clone(&self.idle_notify)) else {
+                            // Node became unroutable/retired before commit; re-enqueue.
+                            break;
+                        };
+                        self.record_dispatch_signals(&candidate, &prefix_input);
+                        return Ok(candidate.into_selection(lease, &prefix_input));
+                    }
+                    () = &mut state_changed => {
+                        state_changed.set(self.notify.notified());
+                        state_changed.as_mut().enable();
+                        self.dispatcher.dispatch_all_available();
+                        if let Ok((candidate, reservation)) = rx.try_recv() {
+                            drop(guard);
+                            if let Some(lease) = reservation.try_commit(Arc::clone(&self.idle_notify)) {
+                                self.record_dispatch_signals(&candidate, &prefix_input);
+                                return Ok(candidate.into_selection(lease, &prefix_input));
+                            }
+                            break;
+                        }
+                        self.validate_routable_model(model, excluded)?;
+                    }
+                    () = &mut timed_wakeup, if next_wakeup.is_some() => {
+                        self.dispatcher.dispatch_all_available();
+                        if let Ok((candidate, reservation)) = rx.try_recv() {
+                            drop(guard);
+                            if let Some(lease) = reservation.try_commit(Arc::clone(&self.idle_notify)) {
+                                self.record_dispatch_signals(&candidate, &prefix_input);
+                                return Ok(candidate.into_selection(lease, &prefix_input));
+                            }
+                            break;
+                        }
+                        self.validate_routable_model(model, excluded)?;
+                    }
                 }
-                () = state_changed => {}
-                () = &mut timed_wakeup, if next_wakeup.is_some() => {}
             }
         }
+    }
+
+    fn validate_routable_model(
+        &self,
+        model: Option<&str>,
+        excluded: &HashSet<String>,
+    ) -> Result<(), GatewayError> {
+        let mut model_nodes = 0usize;
+        let mut healthy_nodes = 0usize;
+        for node in self.nodes.read().iter() {
+            if excluded.contains(node.id()) {
+                continue;
+            }
+            if node.upstream_model(model).is_none() {
+                continue;
+            }
+            model_nodes += 1;
+            if node.is_routable() {
+                healthy_nodes += 1;
+            }
+        }
+        if model_nodes == 0 {
+            return Err(GatewayError::UnknownModel(
+                model.unwrap_or("<unspecified>").to_owned(),
+            ));
+        }
+        if healthy_nodes == 0 {
+            return Err(GatewayError::NoHealthyNode(
+                model.unwrap_or("<unspecified>").to_owned(),
+            ));
+        }
+        Ok(())
     }
 
     pub async fn admit_ingress(&self, body_bytes: usize) -> IngressAdmission {
@@ -412,9 +834,12 @@ impl Scheduler {
         &self,
         model: Option<&str>,
         prefix_input: &PrefixInput,
+        precomputed_prefix_match: Option<&PrefixMatch>,
         excluded: &HashSet<String>,
     ) -> Result<Option<Selection>, GatewayError> {
-        for candidate in self.ranked_candidates(model, prefix_input, excluded)? {
+        for candidate in
+            self.ranked_candidates(model, prefix_input, precomputed_prefix_match, excluded)?
+        {
             if let Some(lease) = candidate.node.try_acquire(Arc::clone(&self.idle_notify)) {
                 self.record_dispatch_signals(&candidate, prefix_input);
                 return Ok(Some(candidate.into_selection(lease, prefix_input)));
@@ -423,15 +848,24 @@ impl Scheduler {
         Ok(None)
     }
 
+    #[allow(clippy::too_many_lines)]
     fn ranked_candidates(
         &self,
         model: Option<&str>,
         prefix_input: &PrefixInput,
+        precomputed_prefix_match: Option<&PrefixMatch>,
         excluded: &HashSet<String>,
     ) -> Result<Vec<Candidate>, GatewayError> {
         let mut model_nodes = 0usize;
         let mut healthy_nodes = 0usize;
-        let prefix_match = self.prefix.best_match(prefix_input);
+        let computed_match;
+        let prefix_match = if let Some(existing) = precomputed_prefix_match {
+            existing
+        } else {
+            computed_match = self.prefix.best_match(prefix_input);
+            &computed_match
+        };
+        let stale_after = Duration::from_millis(self.config.request_stats_stale_ms);
         let mut candidates = Vec::new();
 
         let nodes = self.nodes.read();
@@ -443,39 +877,45 @@ impl Scheduler {
                 continue;
             };
             model_nodes += 1;
-            let health = node.health();
             if !node.is_routable() {
                 continue;
             }
             healthy_nodes += 1;
-            if node
-                .fresh_vllm_waiting()
-                .is_some_and(|waiting| waiting >= node.provider().waiting_threshold)
+
+            let snapshot = node.scheduling_snapshot(stale_after);
+            if snapshot
+                .vllm
+                .is_some_and(|pressure| pressure.waiting >= node.provider().waiting_threshold)
             {
                 continue;
             }
 
-            let active = node.scheduling_load() as f64;
+            let active = snapshot.scheduling_load as f64;
             let capacity = node.max_concurrency() as f64;
             let load = ((active + 1.0) / capacity) / node.weight();
-            let request_stats =
-                node.score_stats(Duration::from_millis(self.config.request_stats_stale_ms));
-            let normalized_latency = request_stats
-                .map_or_default(|(latency_ms, _)| latency_ms / self.config.target_latency_ms);
-            let error_ewma = request_stats.map_or_default(|(_, error_ewma)| error_ewma);
-            let health_penalty = match health {
-                HealthState::Healthy => 0.0,
-                HealthState::Degraded => 0.35,
-                HealthState::Starting => 0.15,
-                HealthState::Unhealthy => unreachable!("unhealthy nodes were filtered"),
+            let base_score = if self.config.adaptive_physics {
+                0.0
+            } else {
+                let normalized_latency = snapshot
+                    .physics
+                    .ttft_ewma_ms
+                    .or(snapshot.physics.latency_ewma_ms)
+                    .map_or(0.0, |latency_ms| latency_ms / self.config.target_latency_ms);
+                let error_ewma = snapshot.physics.error_ewma_decayed;
+                let health_penalty = match snapshot.health {
+                    HealthState::Healthy => 0.0,
+                    HealthState::Degraded => 0.35,
+                    HealthState::Starting => 0.15,
+                    HealthState::Unhealthy => unreachable!("unhealthy nodes were filtered"),
+                };
+                self.config.load_weight * load
+                    + self.config.latency_weight * normalized_latency
+                    + self.config.error_weight * (error_ewma + health_penalty)
             };
-            let base_score = self.config.load_weight * load
-                + self.config.latency_weight * normalized_latency
-                + self.config.error_weight * (error_ewma + health_penalty);
             candidates.push(Candidate {
-                node_instance_id: node.instance_id(),
                 node: Arc::clone(node),
                 upstream_model,
+                snapshot,
                 prefix_match_chars: 0,
                 prefix_match_tokens: 0,
                 prefill_tokens: 0,
@@ -484,6 +924,7 @@ impl Scheduler {
                 score: base_score,
             });
         }
+        drop(nodes);
 
         let model_name = model.unwrap_or("<unspecified>").to_owned();
         if model_nodes == 0 {
@@ -498,7 +939,7 @@ impl Scheduler {
             apply_psks_scoring(
                 &mut candidates,
                 prefix_input,
-                &prefix_match,
+                prefix_match,
                 &self.exact_cache,
                 &self.hot_prefixes,
                 &self.in_flight_prefixes,
@@ -506,7 +947,7 @@ impl Scheduler {
                 queued,
             );
         } else {
-            self.apply_cache_affinity(&mut candidates, prefix_input, &prefix_match);
+            self.apply_cache_affinity(&mut candidates, prefix_input, prefix_match);
         }
 
         candidates.sort_by(|left, right| {
@@ -533,9 +974,10 @@ impl Scheduler {
         prefix_input: &PrefixInput,
         prefix_match: &PrefixMatch,
     ) {
-        let exact_match = prefix_input
-            .token_ids()
-            .map(|tokens| self.exact_cache.matches(tokens));
+        let exact_match = prefix_input.token_ids().map(|tokens| {
+            let ids: Vec<&str> = candidates.iter().map(|c| c.node.id()).collect();
+            self.exact_cache.matches_for(tokens, &ids)
+        });
         let input_tokens = prefix_input.input_tokens();
         let affinity_tokens = prefix_input.affinity_tokens();
         let least_load = candidates
@@ -579,11 +1021,14 @@ impl Scheduler {
                     / self.config.prefix.balance_rel_threshold;
             let credited = (cached_tokens / decay).floor() as usize;
             candidate.prefill_tokens = input_tokens.saturating_sub(credited);
-            candidate.decode_tokens =
-                prefix_input.output_tokens(candidate.node.typical_output_tokens(
-                    Duration::from_millis(self.config.request_stats_stale_ms),
-                ));
-            let work = candidate.node.scheduling_workload();
+            candidate.decode_tokens = prefix_input.output_tokens(
+                candidate
+                    .snapshot
+                    .physics
+                    .typical_output_tokens
+                    .unwrap_or(256),
+            );
+            let work = candidate.snapshot.workload;
             candidate.score += (self.config.prefill_weight
                 * work
                     .prefill_tokens
@@ -633,7 +1078,7 @@ impl Scheduler {
     pub fn set_node_draining(&self, node_id: &str, draining: bool) -> Option<Arc<Node>> {
         let node = self.node(node_id)?;
         if node.set_draining(draining) {
-            self.notify.notify_waiters();
+            self.notify_state_change();
         }
         Some(node)
     }
@@ -644,7 +1089,7 @@ impl Scheduler {
             changed |= node.set_draining(true);
         }
         if changed {
-            self.notify.notify_waiters();
+            self.notify_state_change();
         }
     }
 
@@ -678,6 +1123,7 @@ impl Scheduler {
     }
 
     pub fn notify_state_change(&self) {
+        self.dispatcher.dispatch_all_available();
         self.notify.notify_waiters();
     }
 
@@ -705,12 +1151,16 @@ impl Scheduler {
                 node.id()
             )));
         }
-        node.bind_scheduler_policy(Arc::clone(&self.notify), self.config.request_stats_stale_ms);
+        node.bind_scheduler_policy(
+            Arc::clone(&self.notify),
+            self.config.request_stats_stale_ms,
+            Some(make_release_hook(&self.dispatcher)),
+        );
         configure_exact_cache(&self.exact_cache, &node);
         nodes.push(node);
         nodes.sort_by(|left, right| left.id().cmp(right.id()));
         drop(nodes);
-        self.notify.notify_waiters();
+        self.notify_state_change();
         Ok(())
     }
 
@@ -723,8 +1173,11 @@ impl Scheduler {
             )));
         };
         let replacement = node.with_live_runtime(&nodes[index]);
-        replacement
-            .bind_scheduler_policy(Arc::clone(&self.notify), self.config.request_stats_stale_ms);
+        replacement.bind_scheduler_policy(
+            Arc::clone(&self.notify),
+            self.config.request_stats_stale_ms,
+            Some(make_release_hook(&self.dispatcher)),
+        );
         let previous = std::mem::replace(&mut nodes[index], Arc::clone(&replacement));
         previous.retire();
         replacement.resize_capacity();
@@ -734,7 +1187,7 @@ impl Scheduler {
             .remove_node_owned(node.id(), previous.instance_id());
         configure_exact_cache(&self.exact_cache, node);
         drop(nodes);
-        self.notify.notify_waiters();
+        self.notify_state_change();
         Ok(replacement)
     }
 
@@ -748,9 +1201,18 @@ impl Scheduler {
         self.exact_cache
             .remove_node_owned(node_id, node.instance_id());
         drop(nodes);
-        self.notify.notify_waiters();
+        self.notify_state_change();
         Some(node)
     }
+}
+
+fn make_release_hook(dispatcher: &Arc<WaiterDispatcher>) -> Arc<dyn Fn(&str) + Send + Sync> {
+    let weak = Arc::downgrade(dispatcher);
+    Arc::new(move |node_id: &str| {
+        if let Some(dispatcher) = weak.upgrade() {
+            dispatcher.dispatch_for_node_id(node_id);
+        }
+    })
 }
 
 fn score_cmp(left: f64, right: f64) -> Ordering {
@@ -1497,5 +1959,102 @@ mod tests {
             .unwrap();
         assert_eq!(second_sel.node.id(), "a-first");
         drop((first_sel, second_sel));
+    }
+
+    #[tokio::test]
+    async fn bounded_window_queue_prefers_warm_cache_hit_without_starving_oldest() {
+        use futures_util::FutureExt;
+
+        let only = node("warm-node", 1);
+        let scheduler = Scheduler::new(vec![Arc::clone(&only)], RoutingConfig::default());
+        let warm_tokens: Vec<u64> = (1..=256).collect();
+        scheduler.exact_cache_directory().configure_node_owned(
+            only.id(),
+            64,
+            usize::MAX,
+            only.instance_id(),
+        );
+        scheduler
+            .exact_cache_directory()
+            .apply_owned(
+                only.id(),
+                only.instance_id(),
+                vec![crate::kv_cache::CacheMutation::Store {
+                    hashes: vec![crate::kv_cache::BlockHash::Integer(1)],
+                    parent: None,
+                    token_ids: warm_tokens.clone(),
+                    block_size: 256,
+                    group: 0,
+                }],
+            )
+            .unwrap();
+
+        let make_warm = || {
+            let mut input = prompt(&"w".repeat(4_096));
+            input.set_scoped_token_ids(warm_tokens.clone(), None);
+            input
+        };
+        let make_cold = || {
+            let mut input = prompt(&"c".repeat(4_096));
+            input.set_scoped_token_ids((1_000..1_256).collect(), None);
+            input
+        };
+
+        // Hold the sole permit so subsequent requests queue inside WaiterDispatcher.
+        let mut held = scheduler
+            .acquire(Some("model"), prompt("holder"), &HashSet::new(), 128)
+            .await
+            .unwrap();
+
+        let empty_excluded = HashSet::new();
+        let mut cold_oldest =
+            Box::pin(scheduler.acquire(Some("model"), make_cold(), &empty_excluded, 4_096));
+        assert!(cold_oldest.as_mut().now_or_never().is_none());
+
+        // Queue `QUEUE_MAX_SKIPS + 1` warm waiters behind `cold_oldest`.
+        let mut warm_waiters = Vec::new();
+        for _ in 0..=QUEUE_MAX_SKIPS {
+            let mut waiter =
+                Box::pin(scheduler.acquire(Some("model"), make_warm(), &empty_excluded, 4_096));
+            assert!(waiter.as_mut().now_or_never().is_none());
+            warm_waiters.push(waiter);
+        }
+
+        // For the first `QUEUE_MAX_SKIPS` releases, warm cache hits overtake `cold_oldest`.
+        for warm in warm_waiters.iter_mut().take(QUEUE_MAX_SKIPS) {
+            drop(held);
+            assert!(
+                cold_oldest.as_mut().now_or_never().is_none(),
+                "warm waiter should overtake cold waiter while skips < QUEUE_MAX_SKIPS"
+            );
+            held = warm
+                .as_mut()
+                .now_or_never()
+                .expect("warm waiter must receive the released permit")
+                .unwrap();
+            assert_eq!(held.prefix_match_tokens, 256);
+        }
+
+        // Once `cold_oldest` has been skipped `QUEUE_MAX_SKIPS` times, the next
+        // release MUST serve `cold_oldest` despite another warm waiter still queued.
+        drop(held);
+        let served_oldest = cold_oldest
+            .as_mut()
+            .now_or_never()
+            .expect("cold oldest waiter must not starve past QUEUE_MAX_SKIPS")
+            .unwrap();
+        assert_eq!(served_oldest.prefix_match_tokens, 0);
+        drop(served_oldest);
+
+        // Remaining warm waiter receives the final release cleanly.
+        let final_warm = warm_waiters
+            .pop()
+            .unwrap()
+            .as_mut()
+            .now_or_never()
+            .expect("remaining warm waiter must complete")
+            .unwrap();
+        assert_eq!(final_warm.prefix_match_tokens, 256);
+        drop(final_warm);
     }
 }

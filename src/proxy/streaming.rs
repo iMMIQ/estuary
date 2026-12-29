@@ -43,6 +43,8 @@ enum BridgeChunk {
     Json(Value),
 }
 
+const STREAM_CHANNEL_CAPACITY: usize = 8;
+
 #[allow(clippy::too_many_lines)]
 pub(super) fn streaming_response(upstream: reqwest::Response, ctx: StreamingContext) -> Response {
     let raw_length = upstream.content_length();
@@ -50,7 +52,7 @@ pub(super) fn streaming_response(upstream: reqwest::Response, ctx: StreamingCont
     let headers = upstream.headers().clone();
     let node_id = ctx.lease.node().id().to_owned();
     let stream_node = Arc::clone(ctx.lease.node());
-    let (sender, receiver) = mpsc::channel::<StreamingOutput>(1);
+    let (sender, receiver) = mpsc::channel::<StreamingOutput>(STREAM_CHANNEL_CAPACITY);
     let terminal_failure = Arc::new(parking_lot::Mutex::new(None));
     let pump_failure = Arc::clone(&terminal_failure);
     let is_anthropic = ctx.response_mode.is_anthropic();
@@ -97,7 +99,15 @@ pub(super) fn streaming_response(upstream: reqwest::Response, ctx: StreamingCont
         let mut indexed = false;
         let mut raw_bytes_seen = 0u64;
         let body_deadline = tokio::time::Instant::now() + upstream_body_timeout;
-        let mut idle_deadline = tokio::time::Instant::now() + stream_idle_timeout;
+        let idle_deadline = tokio::time::Instant::now() + stream_idle_timeout;
+        // Reuse pinned timer futures across all chunks instead of registering
+        // and cancelling 3-4 timer wheel entries per SSE frame.
+        let body_sleep = tokio::time::sleep_until(body_deadline);
+        tokio::pin!(body_sleep);
+        let idle_sleep = tokio::time::sleep_until(idle_deadline);
+        tokio::pin!(idle_sleep);
+        let stall_sleep = tokio::time::sleep(downstream_stall_timeout);
+        tokio::pin!(stall_sleep);
         let mut bridge = match ctx.response_mode {
             UpstreamResponseMode::Passthrough => None,
             UpstreamResponseMode::ChatBridge { context } => Some((
@@ -109,24 +119,31 @@ pub(super) fn streaming_response(upstream: reqwest::Response, ctx: StreamingCont
         let mut raw_body = upstream.bytes_stream();
 
         loop {
-            let downstream_wait_started = Instant::now();
-            let permit = tokio::select! {
-                biased;
-                () = sender.closed() => return,
-                () = tokio::time::sleep_until(body_deadline) => {
-                    fail_response_stream(
-                        &pump_failure,
-                        &settings.health,
-                        &mut guard,
-                        StreamFailure::timed_out("upstream response body total timeout"),
-                    );
-                    return;
-                }
-                result = tokio::time::timeout(downstream_stall_timeout, sender.reserve()) => {
-                    match result {
-                        Ok(Ok(permit)) => permit,
-                        Ok(Err(_)) => return,
-                        Err(_) => {
+            let permit = match sender.try_reserve() {
+                Ok(permit) => permit,
+                Err(mpsc::error::TrySendError::Closed(())) => return,
+                Err(mpsc::error::TrySendError::Full(())) => {
+                    let downstream_wait_started = Instant::now();
+                    stall_sleep
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + downstream_stall_timeout);
+                    let permit = tokio::select! {
+                        biased;
+                        () = sender.closed() => return,
+                        () = &mut body_sleep => {
+                            fail_response_stream(
+                                &pump_failure,
+                                &settings.health,
+                                &mut guard,
+                                StreamFailure::timed_out("upstream response body total timeout"),
+                            );
+                            return;
+                        }
+                        () = &mut stall_sleep => {
+                            guard.downstream_blocked_us = guard
+                                .downstream_blocked_us
+                                .saturating_add(micros(downstream_wait_started.elapsed()));
+                            guard.flush_downstream_blocked();
                             if let Some(log) = &mut guard.log_attempt {
                                 log.terminal_error("downstream", "downstream_stall");
                                 log.finish("cancelled", Some("downstream_stall"));
@@ -136,22 +153,21 @@ pub(super) fn streaming_response(upstream: reqwest::Response, ctx: StreamingCont
                             ));
                             return;
                         }
-                    }
+                        result = sender.reserve() => match result {
+                            Ok(permit) => permit,
+                            Err(_) => return,
+                        }
+                    };
+                    guard.downstream_blocked_us = guard
+                        .downstream_blocked_us
+                        .saturating_add(micros(downstream_wait_started.elapsed()));
+                    permit
                 }
             };
-
-            if let Some(log) = &guard.log_attempt {
-                log.update(|attempt| {
-                    *attempt
-                        .timings_us
-                        .entry("downstream_blocked".to_owned())
-                        .or_default() += micros(downstream_wait_started.elapsed());
-                });
-            }
             let item = tokio::select! {
                 biased;
                 () = sender.closed() => return,
-                () = tokio::time::sleep_until(body_deadline) => {
+                () = &mut body_sleep => {
                     fail_response_stream(
                         &pump_failure,
                         &settings.health,
@@ -160,7 +176,7 @@ pub(super) fn streaming_response(upstream: reqwest::Response, ctx: StreamingCont
                     );
                     return;
                 }
-                () = tokio::time::sleep_until(idle_deadline) => {
+                () = &mut idle_sleep => {
                     fail_response_stream(
                         &pump_failure,
                         &settings.health,
@@ -178,7 +194,9 @@ pub(super) fn streaming_response(upstream: reqwest::Response, ctx: StreamingCont
 
             match item {
                 Some(Ok(bytes)) => {
-                    idle_deadline = tokio::time::Instant::now() + stream_idle_timeout;
+                    idle_sleep
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + stream_idle_timeout);
                     guard.capture_raw(&bytes);
                     let output = if let Some((parser, adapter)) = bridge.as_mut() {
                         process_bridged_chunk(parser, adapter, &mut guard, &bytes).await
@@ -386,6 +404,7 @@ fn fail_response_stream(
     *terminal_failure.lock() = Some(failure);
 }
 
+#[allow(clippy::struct_excessive_bools)]
 struct BodyGuard {
     lease: Option<NodeLease>,
     metrics: Arc<Metrics>,
@@ -394,6 +413,11 @@ struct BodyGuard {
     upstream_started: Instant,
     observation: crate::inference_stats::StreamObservation,
     first_token_observed: bool,
+    first_generation_recorded: bool,
+    first_chunk_logged: bool,
+    first_visible_text_logged: bool,
+    last_generation_elapsed: Option<Duration>,
+    downstream_blocked_us: u64,
     last_progress_events: u64,
     last_progress_at: Option<Instant>,
     terminal: bool,
@@ -417,10 +441,26 @@ impl BodyGuard {
             upstream_started,
             observation: crate::inference_stats::StreamObservation::default(),
             first_token_observed: false,
+            first_generation_recorded: false,
+            first_chunk_logged: false,
+            first_visible_text_logged: false,
+            last_generation_elapsed: None,
+            downstream_blocked_us: 0,
             last_progress_events: 0,
             last_progress_at: None,
             terminal: false,
             log_attempt,
+        }
+    }
+
+    fn flush_downstream_blocked(&self) {
+        if let Some(log) = &self.log_attempt {
+            let blocked = self.downstream_blocked_us;
+            log.update(|attempt| {
+                attempt
+                    .timings_us
+                    .insert("downstream_blocked".to_owned(), blocked);
+            });
         }
     }
 
@@ -433,19 +473,23 @@ impl BodyGuard {
                 self.observation.usage,
                 self.observation.provider_timings.mean_itl_seconds(),
                 lease.generations(),
+                self.last_generation_elapsed,
             );
         }
     }
 
-    fn capture_raw(&self, bytes: &[u8]) {
+    fn capture_raw(&mut self, bytes: &[u8]) {
         if let Some(log) = &self.log_attempt {
-            let elapsed = micros(self.upstream_started.elapsed());
-            log.update(|attempt| {
-                attempt
-                    .timings_us
-                    .entry("first_chunk".to_owned())
-                    .or_insert(elapsed);
-            });
+            if !self.first_chunk_logged {
+                self.first_chunk_logged = true;
+                let elapsed = micros(self.upstream_started.elapsed());
+                log.update(|attempt| {
+                    attempt
+                        .timings_us
+                        .entry("first_chunk".to_owned())
+                        .or_insert(elapsed);
+                });
+            }
             log.capture(bytes, true);
         }
     }
@@ -471,11 +515,17 @@ impl BodyGuard {
             && let Some(lease) = &self.lease
             && let Some(telemetry) = &lease.observation
         {
-            telemetry.generation(self.upstream_started.elapsed());
+            if !self.first_generation_recorded {
+                self.first_generation_recorded = true;
+                telemetry.first_generation(self.upstream_started.elapsed());
+            }
+            self.last_generation_elapsed = Some(telemetry.elapsed_since_start());
         }
         if self.observation.has_visible_text
+            && !self.first_visible_text_logged
             && let Some(log) = &self.log_attempt
         {
+            self.first_visible_text_logged = true;
             log.first_visible_text();
         }
         if self.observation.has_output && !self.first_token_observed {
@@ -515,7 +565,11 @@ impl BodyGuard {
             return;
         }
         if let Some(log) = &mut self.log_attempt {
+            let blocked = self.downstream_blocked_us;
             log.update(|attempt| {
+                attempt
+                    .timings_us
+                    .insert("downstream_blocked".to_owned(), blocked);
                 attempt.timings_us.insert(
                     "upstream_done".to_owned(),
                     micros(self.upstream_started.elapsed()),
@@ -563,6 +617,7 @@ impl BodyGuard {
 
     fn failed(&mut self, message: String, health_config: &crate::config::HealthConfig) {
         self.report_telemetry(Outcome::Failed);
+        self.flush_downstream_blocked();
         if let Some(log) = &mut self.log_attempt {
             let class = if message.contains("idle timeout") {
                 "body_idle_timeout"

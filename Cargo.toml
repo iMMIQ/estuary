@@ -55,6 +55,7 @@ estuary-version = { path = "crates/estuary-version" }
 flate2 = "1.1.11"
 futures-util = "0.3.34"
 http = "1.6.0"
+http-body = "1.1.0"
 lru = "0.19.2"
 parking_lot = "0.12.5"
 prometheus-client = "0.26.0"

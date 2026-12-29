@@ -176,7 +176,7 @@ impl ExactCacheDirectory {
             .iter()
             .map(|(id, lock)| (id.clone(), Arc::clone(lock)))
             .collect();
-        let mut matched_tokens = HashMap::new();
+        let mut matched_tokens = HashMap::with_capacity(entries.len());
         for (node_id, node_lock) in entries {
             let node = node_lock.read();
             if !node.authoritative {
@@ -187,6 +187,37 @@ impl ExactCacheDirectory {
             matched_tokens.insert(node_id, matched);
         }
         ExactPrefixMatch { matched_tokens }
+    }
+
+    /// Match `token_ids` only against the specified candidate `node_ids`,
+    /// avoiding read-lock contention on unrelated model pools or excluded nodes.
+    pub fn matches_for(&self, token_ids: &[u64], node_ids: &[&str]) -> ExactPrefixMatch {
+        let entries: Vec<(String, Arc<RwLock<NodeCache>>)> = {
+            let nodes = self.nodes.read();
+            node_ids
+                .iter()
+                .filter_map(|&id| nodes.get(id).map(|lock| (id.to_owned(), Arc::clone(lock))))
+                .collect()
+        };
+        let mut matched_tokens = HashMap::with_capacity(entries.len());
+        for (node_id, node_lock) in entries {
+            let node = node_lock.read();
+            if !node.authoritative {
+                continue;
+            }
+            let matched = node.longest_match(token_ids);
+            drop(node);
+            matched_tokens.insert(node_id, matched);
+        }
+        ExactPrefixMatch { matched_tokens }
+    }
+
+    /// Match `token_ids` against a single node without allocating a map or
+    /// touching any other node's cache lock.
+    pub(crate) fn match_node(&self, node_id: &str, token_ids: &[u64]) -> Option<usize> {
+        let node_lock = self.nodes.read().get(node_id).cloned()?;
+        let node = node_lock.read();
+        node.authoritative.then(|| node.longest_match(token_ids))
     }
 
     pub fn snapshot(&self, node_id: &str) -> NodeCacheSnapshot {

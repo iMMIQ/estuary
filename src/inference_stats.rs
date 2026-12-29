@@ -359,10 +359,70 @@ impl StreamObservation {
             self.incomplete = true;
             return;
         }
-        if let Ok(value) = serde_json::from_slice::<Value>(data) {
+        // Fast zero-allocation borrowed deserialization path for standard SSE
+        // frames, falling back to `Value` only for unexpected field schemas.
+        if let Ok(envelope) = serde_json::from_slice::<StreamChunkEnvelope<'_>>(data) {
+            self.observe_stream_envelope(&envelope);
+        } else if let Ok(value) = serde_json::from_slice::<Value>(data) {
             self.observe_value(&value);
         } else {
             self.incomplete = true;
+        }
+    }
+
+    fn observe_stream_envelope(&mut self, envelope: &StreamChunkEnvelope<'_>) {
+        self.terminal_marker_seen |= matches!(
+            envelope.event_type,
+            StreamEventType::MessageStop | StreamEventType::ResponseCompleted
+        );
+        self.error_seen |= envelope.error.is_some_and(|raw| raw.get() != "null")
+            || matches!(
+                envelope.event_type,
+                StreamEventType::Error
+                    | StreamEventType::ResponseFailed
+                    | StreamEventType::ResponseIncomplete
+            );
+        if let Some(reported) = envelope.usage.as_ref() {
+            self.usage.observe_reported(reported);
+        }
+        if let Some(reported) = envelope.message.as_ref().and_then(|msg| msg.usage.as_ref()) {
+            self.usage.observe_reported(reported);
+        }
+        if let Some(reported) = envelope
+            .response
+            .as_ref()
+            .and_then(|resp| resp.usage.as_ref())
+        {
+            self.usage.observe_reported(reported);
+        }
+        if let Some(raw) = envelope.metrics {
+            self.provider_timings.observe_raw(raw);
+        }
+        if let Some(raw) = envelope.response.as_ref().and_then(|resp| resp.metrics) {
+            self.provider_timings.observe_raw(raw);
+        }
+        let visible = envelope.choices.has_visible_text
+            || (envelope.event_type == StreamEventType::ContentBlockDelta && envelope.delta.text)
+            || (envelope.event_type == StreamEventType::ResponseOutputTextDelta
+                && envelope.delta.as_str);
+        self.has_visible_text |= visible;
+        let generated = envelope.choices.has_generation
+            || match envelope.event_type {
+                StreamEventType::ContentBlockDelta => {
+                    envelope.delta.text || envelope.delta.thinking || envelope.delta.partial_json
+                }
+                StreamEventType::ContentBlockStart => envelope
+                    .content_block
+                    .is_some_and(|block| block.text.0 || block.thinking.0 || block.name.0),
+                StreamEventType::ResponseOutputTextDelta
+                | StreamEventType::ResponseReasoningTextDelta
+                | StreamEventType::ResponseReasoningSummaryTextDelta
+                | StreamEventType::ResponseFunctionCallArgumentsDelta => envelope.delta.as_str,
+                _ => false,
+            };
+        if generated {
+            self.has_output = true;
+            self.generation_events = self.generation_events.saturating_add(1);
         }
     }
 
@@ -438,6 +498,338 @@ fn visible_text(value: &Value) -> bool {
             && nonempty(value.pointer("/delta/text")))
         || (value.get("type").and_then(Value::as_str) == Some("response.output_text.delta")
             && nonempty(value.get("delta")))
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default)]
+struct StreamChunkEnvelope<'a> {
+    #[serde(rename = "type")]
+    event_type: StreamEventType,
+    #[serde(borrow)]
+    error: Option<&'a RawValue>,
+    choices: ChoicesSummary,
+    delta: TopLevelDelta,
+    content_block: Option<ContentBlockSummary>,
+    usage: Option<ReportedUsage>,
+    #[serde(borrow)]
+    metrics: Option<&'a RawValue>,
+    #[serde(borrow)]
+    message: Option<NestedUsageMetrics<'a>>,
+    #[serde(borrow)]
+    response: Option<NestedUsageMetrics<'a>>,
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default)]
+struct NestedUsageMetrics<'a> {
+    usage: Option<ReportedUsage>,
+    #[serde(borrow)]
+    metrics: Option<&'a RawValue>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum StreamEventType {
+    #[default]
+    Other,
+    MessageStop,
+    ResponseCompleted,
+    Error,
+    ResponseFailed,
+    ResponseIncomplete,
+    ContentBlockDelta,
+    ContentBlockStart,
+    ResponseOutputTextDelta,
+    ResponseReasoningTextDelta,
+    ResponseReasoningSummaryTextDelta,
+    ResponseFunctionCallArgumentsDelta,
+}
+
+impl<'de> serde::Deserialize<'de> for StreamEventType {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = StreamEventType;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("event type string")
+            }
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(match v {
+                    "message_stop" => StreamEventType::MessageStop,
+                    "response.completed" => StreamEventType::ResponseCompleted,
+                    "error" => StreamEventType::Error,
+                    "response.failed" => StreamEventType::ResponseFailed,
+                    "response.incomplete" => StreamEventType::ResponseIncomplete,
+                    "content_block_delta" => StreamEventType::ContentBlockDelta,
+                    "content_block_start" => StreamEventType::ContentBlockStart,
+                    "response.output_text.delta" => StreamEventType::ResponseOutputTextDelta,
+                    "response.reasoning_text.delta" => StreamEventType::ResponseReasoningTextDelta,
+                    "response.reasoning_summary_text.delta" => {
+                        StreamEventType::ResponseReasoningSummaryTextDelta
+                    }
+                    "response.function_call_arguments.delta" => {
+                        StreamEventType::ResponseFunctionCallArgumentsDelta
+                    }
+                    _ => StreamEventType::Other,
+                })
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(StreamEventType::Other)
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(StreamEventType::Other)
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(StreamEventType::Other)
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(StreamEventType::Other)
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(StreamEventType::Other)
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(StreamEventType::Other)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(StreamEventType::Other)
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(StreamEventType::Other)
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct NonEmptyStr(bool);
+
+impl<'de> serde::Deserialize<'de> for NonEmptyStr {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = NonEmptyStr;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("optional string")
+            }
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(NonEmptyStr(!v.is_empty()))
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(NonEmptyStr(false))
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(NonEmptyStr(false))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(NonEmptyStr(false))
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(NonEmptyStr(false))
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(NonEmptyStr(false))
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(NonEmptyStr(false))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(NonEmptyStr(false))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(NonEmptyStr(false))
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct ChoicesSummary {
+    has_generation: bool,
+    has_visible_text: bool,
+}
+
+impl<'de> serde::Deserialize<'de> for ChoicesSummary {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = ChoicesSummary;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("choices array")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut summary = ChoicesSummary::default();
+                while let Some(choice) = seq.next_element::<ChoiceSummary>()? {
+                    let visible = choice.text.0 || choice.delta.is_some_and(|d| d.content.0);
+                    let generated = visible
+                        || choice.delta.is_some_and(|d| {
+                            d.reasoning_content.0
+                                || d.reasoning.0
+                                || d.tool_calls.0
+                                || d.function_call
+                                    .is_some_and(|fc| fc.name.0 || fc.arguments.0)
+                        });
+                    summary.has_visible_text |= visible;
+                    summary.has_generation |= generated;
+                }
+                Ok(summary)
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(ChoicesSummary::default())
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(ChoicesSummary::default())
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default)]
+struct ChoiceSummary {
+    text: NonEmptyStr,
+    delta: Option<ChoiceDeltaSummary>,
+}
+
+#[derive(Clone, Copy, Default, serde::Deserialize)]
+#[serde(default)]
+struct ChoiceDeltaSummary {
+    content: NonEmptyStr,
+    reasoning_content: NonEmptyStr,
+    reasoning: NonEmptyStr,
+    tool_calls: ToolCallsSummary,
+    function_call: Option<FunctionCallSummary>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct ToolCallsSummary(bool);
+
+impl<'de> serde::Deserialize<'de> for ToolCallsSummary {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = ToolCallsSummary;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("tool_calls array")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut any = false;
+                while let Some(call) = seq.next_element::<ToolCallItemSummary>()? {
+                    any |= call.function.is_some_and(|fc| fc.name.0 || fc.arguments.0);
+                }
+                Ok(ToolCallsSummary(any))
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(ToolCallsSummary(false))
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(ToolCallsSummary(false))
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default)]
+struct ToolCallItemSummary {
+    function: Option<FunctionCallSummary>,
+}
+
+#[derive(Clone, Copy, Default, serde::Deserialize)]
+#[serde(default)]
+struct FunctionCallSummary {
+    name: NonEmptyStr,
+    arguments: NonEmptyStr,
+}
+
+#[derive(Clone, Copy, Default, serde::Deserialize)]
+#[serde(default)]
+struct ContentBlockSummary {
+    text: NonEmptyStr,
+    thinking: NonEmptyStr,
+    name: NonEmptyStr,
+}
+
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Clone, Copy, Default)]
+struct TopLevelDelta {
+    as_str: bool,
+    text: bool,
+    thinking: bool,
+    partial_json: bool,
+}
+
+impl<'de> serde::Deserialize<'de> for TopLevelDelta {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = TopLevelDelta;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("delta string or object")
+            }
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(TopLevelDelta {
+                    as_str: !v.is_empty(),
+                    ..TopLevelDelta::default()
+                })
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut delta = TopLevelDelta::default();
+                while let Some(key) = map.next_key::<&str>()? {
+                    match key {
+                        "text" => delta.text |= map.next_value::<NonEmptyStr>()?.0,
+                        "thinking" => delta.thinking |= map.next_value::<NonEmptyStr>()?.0,
+                        "partial_json" => delta.partial_json |= map.next_value::<NonEmptyStr>()?.0,
+                        _ => {
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(delta)
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(TopLevelDelta::default())
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(TopLevelDelta::default())
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
 }
 
 #[cfg(test)]

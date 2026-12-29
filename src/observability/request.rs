@@ -160,12 +160,15 @@ impl Observation {
             2
         });
     }
-    pub(crate) fn generation(&self, upstream_elapsed: Duration) {
-        let mut pending = self.pending.lock();
+    pub(crate) fn first_generation(&self, upstream_elapsed: Duration) {
         let elapsed = self.started.elapsed();
+        let mut pending = self.pending.lock();
         pending.first_output.get_or_insert(elapsed);
         pending.upstream_ttft.get_or_insert(upstream_elapsed);
         pending.last_output = Some(elapsed);
+    }
+    pub(crate) fn elapsed_since_start(&self) -> Duration {
+        self.started.elapsed()
     }
     pub(crate) fn upstream(
         &self,
@@ -173,8 +176,12 @@ impl Observation {
         usage: Usage,
         tpot: Option<f64>,
         generations: usize,
+        last_output: Option<Duration>,
     ) {
         let mut pending = self.pending.lock();
+        if let Some(last) = last_output {
+            pending.last_output = Some(last);
+        }
         pending.upstream = Some(outcome);
         pending.usage = usage;
         pending.tpot = tpot.filter(|value| value.is_finite() && *value > 0.0);

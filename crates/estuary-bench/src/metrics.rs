@@ -51,7 +51,9 @@ pub struct RunReport {
     pub tpot_p95_ms: f64,
     pub tpot_p99_ms: f64,
     pub e2e_p50_ms: f64,
+    pub e2e_p95_ms: f64,
     pub e2e_p99_ms: f64,
+    pub queue_wait_p95_ms: f64,
     pub queue_wait_p99_ms: f64,
     pub cache_hit_rate_pct: f64,
     pub preemptions: usize,
@@ -205,7 +207,9 @@ pub fn summarize_run(input: &ReportInputs<'_>) -> RunReport {
         tpot_p95_ms: percentile(&mut tpots, 95.0),
         tpot_p99_ms: percentile(&mut tpots, 99.0),
         e2e_p50_ms: percentile(&mut e2es, 50.0),
+        e2e_p95_ms: percentile(&mut e2es, 95.0),
         e2e_p99_ms: percentile(&mut e2es, 99.0),
+        queue_wait_p95_ms: percentile(&mut waits, 95.0),
         queue_wait_p99_ms: percentile(&mut waits, 99.0),
         cache_hit_rate_pct,
         preemptions: input.total_preemptions,
@@ -261,22 +265,24 @@ pub fn format_markdown(reports: &[RunReport]) -> String {
                 "### Scenario: `{}` (rate_scale={:.2}, measured={}/{})\n",
                 report.scenario, report.rate_scale, report.measured_requests, report.total_requests,
             );
-            out.push_str("| Policy | SLO% | Goodput (rps) | TTFT p50 | TTFT p99 | TPOT p99 | E2E p99 | Cache Hit% | Preempt | Err/TO | Jain |\n");
+            out.push_str("| Policy | SLO% | Goodput (rps) | TTFT p50 | TTFT p95 | TTFT p99 | TPOT p95 | TPOT p99 | E2E p95 | Cache Hit% | Preempt | Err/TO | Jain |\n");
             out.push_str(
-                "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n",
+                "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n",
             );
             current_group = Some(group);
         }
         let _ = writeln!(
             out,
-            "| `{}` | {:.1}% | {:.2} | {:.0}ms | {:.0}ms | {:.1}ms | {:.0}ms | {:.1}% | {} | {}/{} | {:.3} |",
+            "| `{}` | {:.1}% | {:.2} | {:.0}ms | {:.0}ms | {:.0}ms | {:.1}ms | {:.1}ms | {:.0}ms | {:.1}% | {} | {}/{} | {:.3} |",
             report.policy,
             report.slo_attainment_pct,
             report.goodput_rps,
             report.ttft_p50_ms,
+            report.ttft_p95_ms,
             report.ttft_p99_ms,
+            report.tpot_p95_ms,
             report.tpot_p99_ms,
-            report.e2e_p99_ms,
+            report.e2e_p95_ms,
             report.cache_hit_rate_pct,
             report.preemptions,
             report.errors,

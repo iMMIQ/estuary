@@ -7,7 +7,14 @@ use std::{
 };
 
 use anyhow::Result;
-use axum::{Json, Router, body::Bytes, http::StatusCode, routing::post};
+use axum::{
+    Json, Router,
+    body::Bytes,
+    http::{HeaderMap, StatusCode, header::CONTENT_TYPE},
+    response::{IntoResponse, Response},
+    routing::post,
+    serve::ListenerExt as _,
+};
 use estuary::{
     Gateway, Settings,
     config::{NodeConfig, PrefixConfig, ProviderConfig, ProviderKind, RoutingConfig},
@@ -84,6 +91,9 @@ impl Server {
     async fn spawn(router: Router) -> Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
+        let listener = listener.tap_io(|stream| {
+            let _ = stream.set_nodelay(true);
+        });
         let task = tokio::spawn(async move {
             axum::serve(listener, router)
                 .await
@@ -103,8 +113,25 @@ impl Drop for Server {
     }
 }
 
-async fn chat_response(_: Bytes) -> &'static str {
-    r#"{"id":"chatcmpl_bench","object":"chat.completion","model":"bench","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}"#
+async fn chat_response(body: Bytes) -> Response {
+    if body.windows(13).any(|w| w == br#""stream":true"#) {
+        let mut sse = String::with_capacity(4096);
+        for index in 0..16 {
+            sse.push_str(
+                r#"data: {"id":"chatcmpl_bench","object":"chat.completion.chunk","model":"bench","choices":[{"index":0,"delta":{"content":"tok"},"finish_reason":null}]}"#,
+            );
+            let _ = index;
+            sse.push_str("\n\n");
+        }
+        sse.push_str(
+            r#"data: {"id":"chatcmpl_bench","object":"chat.completion.chunk","model":"bench","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":16}}"#,
+        );
+        sse.push_str("\n\ndata: [DONE]\n\n");
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, "text/event-stream".parse().unwrap());
+        return (headers, sse).into_response();
+    }
+    r#"{"id":"chatcmpl_bench","object":"chat.completion","model":"bench","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}"#.into_response()
 }
 
 async fn tokenize_response(_: Bytes) -> Json<Value> {
@@ -164,7 +191,7 @@ async fn main() -> Result<()> {
     let client = Client::builder().no_proxy().build()?;
 
     println!("end-to-end mock-vLLM benchmark ({requests} requests per scenario)");
-    println!("protocol\tprompt\tnodes\tthroughput_rps\tp50_ms\tp99_ms\trss_kib");
+    println!("protocol\tprompt\tnodes\tthroughput_rps\tp50_ms\tp95_ms\tp99_ms\trss_kib");
     for nodes in NODE_COUNTS {
         let gateway = gateway(&upstream, nodes).await?;
         for protocol in Protocol::ALL {
@@ -192,17 +219,53 @@ async fn main() -> Result<()> {
                 let elapsed = started.elapsed();
                 latencies.sort_unstable();
                 println!(
-                    "{}\t{}\t{}\t{:.1}\t{:.3}\t{:.3}\t{}",
+                    "{}\t{}\t{}\t{:.1}\t{:.3}\t{:.3}\t{:.3}\t{}",
                     protocol.name(),
                     prompt_size,
                     nodes,
                     requests as f64 / elapsed.as_secs_f64(),
                     percentile(&latencies, 50).as_secs_f64() * 1_000.0,
+                    percentile(&latencies, 95).as_secs_f64() * 1_000.0,
                     percentile(&latencies, 99).as_secs_f64() * 1_000.0,
                     rss_kib().unwrap_or_default(),
                 );
             }
         }
+        // Also benchmark SSE streaming throughput and P95 latency.
+        let stream_payload = Bytes::from(serde_json::to_vec(&json!({
+            "model": "bench",
+            "stream": true,
+            "messages": [{"role": "user", "content": "x".repeat(2048)}],
+        }))?);
+        let url = gateway.url("/v1/chat/completions");
+        for _ in 0..4 {
+            benchmark_request(&client, &url, Protocol::OpenAi, stream_payload.clone()).await?;
+        }
+        let concurrency = (nodes * 4).min(requests).max(1);
+        let started = Instant::now();
+        let mut latencies = stream::iter(0..requests)
+            .map(|_| {
+                let client = client.clone();
+                let url = url.clone();
+                let payload = stream_payload.clone();
+                async move { benchmark_request(&client, &url, Protocol::OpenAi, payload).await }
+            })
+            .buffer_unordered(concurrency)
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .collect::<Result<Vec<_>>>()?;
+        let elapsed = started.elapsed();
+        latencies.sort_unstable();
+        println!(
+            "openai_chat_stream\t2048\t{}\t{:.1}\t{:.3}\t{:.3}\t{:.3}\t{}",
+            nodes,
+            requests as f64 / elapsed.as_secs_f64(),
+            percentile(&latencies, 50).as_secs_f64() * 1_000.0,
+            percentile(&latencies, 95).as_secs_f64() * 1_000.0,
+            percentile(&latencies, 99).as_secs_f64() * 1_000.0,
+            rss_kib().unwrap_or_default(),
+        );
     }
 
     benchmark_prefix_preprocessing(requests);

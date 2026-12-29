@@ -23,6 +23,7 @@ fn final_outcomes_are_independent_of_logging_and_http_success() {
                 },
                 None,
                 1,
+                None,
             );
         }
         let mut delivery = Delivery::new(observation);
@@ -81,14 +82,12 @@ fn histories_and_dimensions_remain_bounded() {
         delivery.complete = true;
         drop(delivery);
     }
-    let mut state = hub.state.lock();
+    let mut fleet = hub.fleet.lock();
     for tick in 1..1200 {
-        state
-            .fleet
-            .sample(f64::from(tick), u64::try_from(tick).unwrap() * 1000);
+        fleet.sample(f64::from(tick), u64::try_from(tick).unwrap() * 1000);
     }
-    assert!(state.fleet.history.len() <= 180);
-    drop(state);
+    assert!(fleet.history.len() <= 180);
+    drop(fleet);
     let snapshot = hub.snapshot("fleet", "", 300);
     assert_eq!(snapshot.models.len(), MAX_SCOPES_PER_KIND);
     assert!(snapshot.limited_events > 0);
@@ -178,7 +177,7 @@ fn embeddings_do_not_lower_output_coverage_and_cache_denominators_are_paired() {
             observation.non_generating();
         }
         observation.headers(200, false);
-        observation.upstream(Outcome::Success, usage, None, 1);
+        observation.upstream(Outcome::Success, usage, None, 1, None);
         let mut delivery = Delivery::new(observation);
         delivery.complete = true;
     }
@@ -195,13 +194,13 @@ fn short_requests_preserve_peak_inflight_and_missing_usage_stays_unknown() {
         .map(|_| Delivery::new(hub.begin()))
         .collect::<Vec<_>>();
     drop(deliveries);
-    let mut state = hub.state.lock();
-    state.fleet.sample(1.0, 1000);
-    assert_eq!(state.fleet.pressure.active, 0);
-    assert_eq!(state.fleet.history.back().unwrap().peaks.active, 4);
-    assert_eq!(state.fleet.rates.output.raw, None);
-    state.fleet.sample(2.0, 2000);
-    assert_eq!(state.fleet.history.back().unwrap().peaks.active, 4);
+    let mut fleet = hub.fleet.lock();
+    fleet.sample(1.0, 1000);
+    assert_eq!(fleet.pressure.active, 0);
+    assert_eq!(fleet.history.back().unwrap().peaks.active, 4);
+    assert_eq!(fleet.rates.output.raw, None);
+    fleet.sample(2.0, 2000);
+    assert_eq!(fleet.history.back().unwrap().peaks.active, 4);
 }
 
 #[test]

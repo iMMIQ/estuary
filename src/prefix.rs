@@ -14,10 +14,10 @@ use crate::{config::PrefixConfig, time::Instant};
 
 const MAX_TREE_KEY_BYTES: usize = 1_024;
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct PrefixInput {
-    tree_key: String,
-    text: String,
+    tree_key: Arc<str>,
+    text: Arc<str>,
     char_count: usize,
     token_ids: Option<Arc<[u64]>>,
     token_node_ids: Option<Arc<[String]>>,
@@ -25,6 +25,24 @@ pub struct PrefixInput {
     estimated_affinity_tokens: usize,
     output_limit: Option<usize>,
     generations: usize,
+    cached_fingerprint: Option<(u64, u64)>,
+}
+
+impl Default for PrefixInput {
+    fn default() -> Self {
+        Self {
+            tree_key: Arc::from(""),
+            text: Arc::from(""),
+            char_count: 0,
+            token_ids: None,
+            token_node_ids: None,
+            estimated_tokens: 0,
+            estimated_affinity_tokens: 0,
+            output_limit: None,
+            generations: 0,
+            cached_fingerprint: None,
+        }
+    }
 }
 
 impl PrefixInput {
@@ -55,8 +73,12 @@ impl PrefixInput {
     /// Stable 64-bit fingerprint of the prompt prefix used for hot-key replica
     /// planning (shared leading prefix) and in-flight prefill stampede tracking
     /// (full indexed prompt hash so distinct multi-turn sessions sharing only a
-    /// base system prompt never collide).
+    /// base system prompt never collide). Cached on construction/token update.
     pub(crate) fn prefix_fingerprint(&self) -> Option<(u64, u64)> {
+        self.cached_fingerprint
+    }
+
+    fn compute_fingerprint(&self) -> Option<(u64, u64)> {
         if let Some(tokens) = self.token_ids.as_deref()
             && tokens.len() >= 16
         {
@@ -180,15 +202,26 @@ impl PrefixInput {
     pub fn set_token_ids(&mut self, token_ids: Vec<u64>) {
         self.token_ids = Some(token_ids.into());
         self.token_node_ids = None;
+        self.cached_fingerprint = self.compute_fingerprint();
     }
 
+    pub(crate) fn set_shared_token_ids(
+        &mut self,
+        token_ids: Arc<[u64]>,
+        node_ids: Option<Vec<String>>,
+    ) {
+        self.token_ids = Some(token_ids);
+        self.token_node_ids = node_ids.map(Into::into);
+        self.cached_fingerprint = self.compute_fingerprint();
+    }
+
+    #[cfg(test)]
     pub(crate) fn set_scoped_token_ids(
         &mut self,
         token_ids: Vec<u64>,
         node_ids: Option<Vec<String>>,
     ) {
-        self.set_token_ids(token_ids);
-        self.token_node_ids = node_ids.map(Into::into);
+        self.set_shared_token_ids(token_ids.into(), node_ids);
     }
 
     pub(crate) fn tokens_apply_to_node(&self, node_id: &str) -> bool {
@@ -634,11 +667,11 @@ impl PrefixDirectory {
         for _ in 0..2 {
             // Fast path: look up an existing tree under a shared directory read lock
             // so inserts for different models/endpoints do not contend globally.
-            let entry = if let Some(existing) = self.trees.read().get(&input.tree_key).cloned() {
+            let entry = if let Some(existing) = self.trees.read().get(&*input.tree_key).cloned() {
                 existing
             } else {
                 let mut trees = self.trees.write();
-                if let Some(existing) = trees.get(&input.tree_key).cloned() {
+                if let Some(existing) = trees.get(&*input.tree_key).cloned() {
                     existing
                 } else {
                     if trees.len() >= self.max_trees {
@@ -649,7 +682,7 @@ impl PrefixDirectory {
                         last_recorded: AtomicU64::new(epoch),
                         accounted_chars: AtomicUsize::new(0),
                     });
-                    trees.insert(input.tree_key.clone(), Arc::clone(&created));
+                    trees.insert(input.tree_key.to_string(), Arc::clone(&created));
                     created
                 }
             };
@@ -704,13 +737,56 @@ impl PrefixDirectory {
         if !self.enabled || input.text.is_empty() || input.tree_key.len() > MAX_TREE_KEY_BYTES {
             return PrefixMatch::default();
         }
-        let entry = self.trees.read().get(&input.tree_key).cloned();
+        let entry = self.trees.read().get(&*input.tree_key).cloned();
         entry.map_or_else(PrefixMatch::default, |entry| {
             entry
                 .tree
                 .read()
                 .prefix_match(&input.text, input.char_count())
         })
+    }
+
+    /// Look up the approximate prefix match for a single `node_id` without
+    /// allocating a full multi-node `HashMap`.
+    pub(crate) fn match_node(
+        &self,
+        node_id: &str,
+        input: &PrefixInput,
+    ) -> Option<(NodeMatch, usize)> {
+        if !self.enabled || input.text.is_empty() || input.tree_key.len() > MAX_TREE_KEY_BYTES {
+            return None;
+        }
+        let entry = self.trees.read().get(&*input.tree_key).cloned()?;
+        let tree = entry.tree.read();
+        let mut current = &tree.root;
+        let mut remaining: &str = &input.text;
+        let mut matched_chars = 0usize;
+        let mut best: Option<NodeMatch> = None;
+        let now = Instant::now();
+        while let Some(first) = remaining.chars().next() {
+            let Some(child) = current.children.get(&first) else {
+                break;
+            };
+            let full_edge = remaining.starts_with(&child.text);
+            let shared = if full_edge {
+                child.char_count
+            } else {
+                shared_prefix_chars(remaining, &child.text)
+            };
+            matched_chars += shared;
+            if let Some(state) = child.tenants.get(node_id) {
+                best = Some(NodeMatch {
+                    chars: matched_chars,
+                    age_seconds: now.saturating_duration_since(state.last_seen).as_secs_f64(),
+                });
+            }
+            if !full_edge {
+                break;
+            }
+            remaining = &remaining[child.text.len()..];
+            current = child;
+        }
+        best.map(|m| (m, input.char_count()))
     }
 
     pub fn clear_node(&self, node_id: &str) {
@@ -776,12 +852,15 @@ pub fn routing_text(
         return PrefixInput::default().with_workload(endpoint, body);
     }
 
-    let tree_key = format!("{endpoint}\u{1f}{}", model.unwrap_or("<unspecified>"));
+    let tree_key: Arc<str> = Arc::from(format!(
+        "{endpoint}\u{1f}{}",
+        model.unwrap_or("<unspecified>")
+    ));
     let mut canonical = BoundedCanonical::new(config.max_request_chars);
     let Some(body) = body else {
         return PrefixInput {
             tree_key,
-            text: String::new(),
+            text: Arc::from(""),
             char_count: 0,
             token_ids: None,
             ..PrefixInput::default()
@@ -836,14 +915,16 @@ pub fn routing_text(
     }
 
     let (text, char_count) = canonical.finish();
-    PrefixInput {
+    let mut input = PrefixInput {
         tree_key,
         char_count,
-        text,
+        text: Arc::from(text),
         token_ids: None,
         ..PrefixInput::default()
     }
-    .with_workload(endpoint, Some(body))
+    .with_workload(endpoint, Some(body));
+    input.cached_fingerprint = input.compute_fingerprint();
+    input
 }
 
 struct BoundedCanonical {
@@ -1299,8 +1380,8 @@ mod tests {
         for index in 0..150 {
             let node_id = format!("node-{}", index % 4);
             let input = PrefixInput {
-                tree_key: format!("model-{}", (index / 7) % 5),
-                text: format!("共享前缀-{}-{}", index % 6, "x".repeat(index % 20)),
+                tree_key: format!("model-{}", (index / 7) % 5).into(),
+                text: format!("共享前缀-{}-{}", index % 6, "x".repeat(index % 20)).into(),
                 ..PrefixInput::default()
             };
             directory.record(&node_id, &input);
@@ -1421,8 +1502,9 @@ mod tests {
                     for iter in 0..400 {
                         let node_id = format!("node-{}", (worker + iter) % 4);
                         let input = PrefixInput {
-                            tree_key: format!("model-{}", (worker + iter / 3) % 6),
-                            text: format!("prefix-{}-{}", iter % 5, "x".repeat((iter % 24) + 1)),
+                            tree_key: format!("model-{}", (worker + iter / 3) % 6).into(),
+                            text: format!("prefix-{}-{}", iter % 5, "x".repeat((iter % 24) + 1))
+                                .into(),
                             ..PrefixInput::default()
                         };
                         directory.record(&node_id, &input);

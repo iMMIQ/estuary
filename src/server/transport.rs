@@ -93,6 +93,7 @@ impl Listener for BoundedTcpListener {
             };
             match accepted {
                 Ok((stream, address)) => {
+                    let _ = stream.set_nodelay(true);
                     let ip = address.ip();
                     if self.track_public && !self.connections.open(ip) {
                         continue;

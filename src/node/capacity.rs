@@ -62,6 +62,7 @@ impl Capacity {
         })
     }
 
+    #[cfg(test)]
     pub(super) async fn acquire(self: &Arc<Self>) -> CapacityPermit {
         let permit = Arc::clone(&self.semaphore)
             .acquire_owned()

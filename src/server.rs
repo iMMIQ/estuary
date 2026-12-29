@@ -528,6 +528,8 @@ fn build_http_client(
     let mut builder = reqwest::Client::builder()
         .connect_timeout(Duration::from_millis(connect_timeout_ms))
         .pool_idle_timeout(pool_idle_timeout)
+        .tcp_nodelay(true)
+        .tcp_keepalive(Duration::from_secs(30))
         .no_proxy()
         .redirect(Policy::none())
         .user_agent(estuary_version::USER_AGENT);

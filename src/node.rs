@@ -76,6 +76,7 @@ struct ProviderRuntime {
     running: usize,
     waiting: usize,
     kv_cache_usage: Option<f64>,
+    active_kv_tokens_at_scrape: u128,
     prefix_cache_queries_total: Option<f64>,
     prefix_cache_hits_total: Option<f64>,
     preemptions_total: Option<f64>,
@@ -98,6 +99,7 @@ impl ProviderRuntime {
             running: 0,
             waiting: 0,
             kv_cache_usage: None,
+            active_kv_tokens_at_scrape: 0,
             prefix_cache_queries_total: None,
             prefix_cache_hits_total: None,
             preemptions_total: None,
@@ -112,6 +114,24 @@ impl ProviderRuntime {
     fn is_fresh(&self, stale_ms: u64) -> bool {
         self.telemetry_updated_at
             .is_some_and(|updated| updated.elapsed() <= Duration::from_millis(stale_ms))
+    }
+}
+
+fn encode_provider_state(state: ProviderState) -> u8 {
+    match state {
+        ProviderState::Generic => 0,
+        ProviderState::Checking => 1,
+        ProviderState::Ready => 2,
+        ProviderState::Incompatible => 3,
+    }
+}
+
+fn decode_provider_state(raw: u8) -> ProviderState {
+    match raw {
+        0 => ProviderState::Generic,
+        1 => ProviderState::Checking,
+        2 => ProviderState::Ready,
+        _ => ProviderState::Incompatible,
     }
 }
 
@@ -168,6 +188,7 @@ pub(crate) struct VllmPressure {
     pub waiting: usize,
     pub waiting_threshold: usize,
     pub kv_cache_usage: Option<f64>,
+    pub active_kv_tokens_at_scrape: u128,
     pub preemptions_per_minute: f64,
     pub cache_hit_ratio: Option<f64>,
 }
@@ -176,11 +197,24 @@ pub(crate) struct VllmPressure {
 pub(crate) struct NodePhysicsStats {
     pub latency_ewma_ms: Option<f64>,
     pub ttft_ewma_ms: Option<f64>,
+    pub ttft_age_secs: Option<f64>,
     pub tpot_ewma_ms: Option<f64>,
     pub base_tpot_ewma_ms: Option<f64>,
+    pub tpot_age_secs: Option<f64>,
     pub prefill_ms_per_token: Option<f64>,
+    pub typical_output_tokens: Option<usize>,
     pub error_ewma_decayed: f64,
     pub overload_backoff: f64,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct NodeSchedulingSnapshot {
+    pub local_active: usize,
+    pub scheduling_load: usize,
+    pub health: HealthState,
+    pub workload: Workload,
+    pub physics: NodePhysicsStats,
+    pub vllm: Option<VllmPressure>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -191,17 +225,40 @@ pub(crate) struct VllmMetricsSnapshot {
     pub kv_cache_usage: Option<f64>,
 }
 
-#[derive(Debug)]
+type ReleaseHook = Arc<dyn Fn(&str) + Send + Sync>;
+
 struct CapacityRuntime {
     capacity: Arc<Capacity>,
     active: AtomicUsize,
     workload: Mutex<Workload>,
+    on_release: Mutex<Option<ReleaseHook>>,
 }
 
-#[derive(Debug, Default)]
+impl std::fmt::Debug for CapacityRuntime {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CapacityRuntime")
+            .field("capacity", &self.capacity)
+            .field("active", &self.active)
+            .field("workload", &self.workload)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug)]
 struct EngineRuntime {
     circuit: Mutex<CircuitRuntime>,
+    circuit_closed: AtomicBool,
     stats: Mutex<RuntimeStats>,
+}
+
+impl Default for EngineRuntime {
+    fn default() -> Self {
+        Self {
+            circuit: Mutex::new(CircuitRuntime::default()),
+            circuit_closed: AtomicBool::new(true),
+            stats: Mutex::new(RuntimeStats::default()),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -217,6 +274,7 @@ pub struct Node {
     headers: HeaderMap,
     provider: ProviderConfig,
     provider_runtime: Mutex<ProviderRuntime>,
+    provider_state_fast: AtomicU8,
     provider_generation: AtomicU64,
     route_while_starting: bool,
     lifecycle: AtomicU8,
@@ -341,6 +399,10 @@ impl Node {
             weight: config.weight,
             headers,
             provider_runtime: Mutex::new(ProviderRuntime::new(config.provider.kind)),
+            provider_state_fast: AtomicU8::new(encode_provider_state(match config.provider.kind {
+                ProviderKind::Openai => ProviderState::Generic,
+                ProviderKind::Vllm => ProviderState::Checking,
+            })),
             provider: config.provider.clone(),
             provider_generation: AtomicU64::new(0),
             route_while_starting,
@@ -362,6 +424,7 @@ impl Node {
                 capacity: Capacity::new(config.max_concurrency),
                 active: AtomicUsize::new(0),
                 workload: Mutex::new(Workload::default()),
+                on_release: Mutex::new(None),
             }),
             health: Arc::new(AtomicU8::new(HealthState::Starting.encode())),
         }))
@@ -396,6 +459,11 @@ impl Node {
                 previous.provider_runtime.lock().clone()
             } else {
                 self.provider_runtime.lock().clone()
+            }),
+            provider_state_fast: AtomicU8::new(if same_upstream {
+                previous.provider_state_fast.load(Ordering::Acquire)
+            } else {
+                self.provider_state_fast.load(Ordering::Acquire)
             }),
             provider_generation: AtomicU64::new(if same_upstream {
                 previous.provider_generation()
@@ -433,10 +501,25 @@ impl Node {
         &self,
         state_notify: Arc<Notify>,
         request_stats_stale_ms: u64,
+        on_release: Option<ReleaseHook>,
     ) {
         *self.state_notify.lock() = Some(state_notify);
+        if let Some(hook) = on_release {
+            *self.capacity.on_release.lock() = Some(hook);
+        }
         self.request_stats_stale_ms
             .store(request_stats_stale_ms.max(1), Ordering::Relaxed);
+    }
+
+    pub(crate) fn notify_capacity_released(&self) {
+        let hook = self.capacity.on_release.lock().clone();
+        if let Some(hook) = hook {
+            hook(&self.id);
+        }
+    }
+
+    pub(crate) fn available_permits(&self) -> usize {
+        self.capacity.capacity.available()
     }
 
     fn notify_state_change(&self) {
@@ -541,7 +624,7 @@ impl Node {
     }
 
     pub fn provider_state(&self) -> ProviderState {
-        self.provider_runtime.lock().state
+        decode_provider_state(self.provider_state_fast.load(Ordering::Acquire))
     }
 
     pub fn provider_is_ready(&self) -> bool {
@@ -582,6 +665,10 @@ impl Node {
             runtime.counters = telemetry::Tracker::default();
         }
         runtime.state = ProviderState::Ready;
+        self.provider_state_fast.store(
+            encode_provider_state(ProviderState::Ready),
+            Ordering::Release,
+        );
         runtime.version = Some(version);
         runtime.compatibility_error = None;
     }
@@ -595,6 +682,10 @@ impl Node {
             self.bump_provider_generation();
         }
         runtime.state = ProviderState::Incompatible;
+        self.provider_state_fast.store(
+            encode_provider_state(ProviderState::Incompatible),
+            Ordering::Release,
+        );
         runtime.version = version;
         runtime.compatibility_error = Some(error);
         runtime.telemetry_updated_unix_ms = None;
@@ -668,6 +759,7 @@ impl Node {
     pub(crate) fn record_vllm_metrics(&self, telemetry: VllmMetricsSnapshot) {
         let now = Instant::now();
         let updated_at = unix_millis();
+        let active_kv_at_scrape = self.scheduling_workload().active_kv_tokens;
         let prefix_queries =
             sum_counter_kind(&telemetry.counter_series, CounterKind::PrefixQueries);
         let prefix_hits = sum_counter_kind(&telemetry.counter_series, CounterKind::PrefixHits);
@@ -681,6 +773,7 @@ impl Node {
         runtime.running = telemetry.running;
         runtime.waiting = telemetry.waiting;
         runtime.kv_cache_usage = telemetry.kv_cache_usage;
+        runtime.active_kv_tokens_at_scrape = active_kv_at_scrape;
         runtime.prefix_cache_queries_total = prefix_queries;
         runtime.prefix_cache_hits_total = prefix_hits;
         runtime.preemptions_total = preemptions;
@@ -725,6 +818,7 @@ impl Node {
             waiting: runtime.waiting,
             waiting_threshold: self.provider.waiting_threshold.max(1),
             kv_cache_usage: runtime.kv_cache_usage,
+            active_kv_tokens_at_scrape: runtime.active_kv_tokens_at_scrape,
             preemptions_per_minute: runtime
                 .counters
                 .snapshot
@@ -732,6 +826,27 @@ impl Node {
                 .unwrap_or(0.0),
             cache_hit_ratio: runtime.counters.snapshot.cache_hit_ratio,
         })
+    }
+
+    /// Capture every runtime scheduling signal for this node with at most one
+    /// lock per internal subsystem (`provider_runtime`, `workload`, `stats`).
+    pub(crate) fn scheduling_snapshot(&self, stale_after: Duration) -> NodeSchedulingSnapshot {
+        let local_active = self.active();
+        let health = self.health();
+        let vllm = self.fresh_vllm_pressure();
+        let scheduling_load = vllm.map_or(local_active, |pressure| {
+            local_active.max(pressure.running.saturating_add(pressure.waiting))
+        });
+        let workload = self.scheduling_workload();
+        let physics = self.physics_stats(stale_after);
+        NodeSchedulingSnapshot {
+            local_active,
+            scheduling_load,
+            health,
+            workload,
+            physics,
+            vllm,
+        }
     }
 
     pub(crate) fn vllm_waiting_stale_at(&self) -> Option<Instant> {
@@ -800,6 +915,9 @@ impl Node {
     }
 
     fn circuit_accepting_requests(&self) -> bool {
+        if self.engine.circuit_closed.load(Ordering::Acquire) {
+            return true;
+        }
         let mut circuit = self.engine.circuit.lock();
         Self::refresh_circuit_locked(&mut circuit);
         match circuit.state {
@@ -887,6 +1005,7 @@ impl Node {
                 circuit.half_open_successes = circuit.half_open_successes.saturating_add(1);
                 if circuit.half_open_successes >= self.circuit_config.half_open_success_threshold {
                     circuit.state = CircuitState::Closed;
+                    self.engine.circuit_closed.store(true, Ordering::Release);
                     circuit.consecutive_failures = 0;
                     circuit.half_open_successes = 0;
                     circuit.half_open_in_flight = 0;
@@ -918,6 +1037,7 @@ impl Node {
         if should_open {
             let now = unix_millis();
             circuit.state = CircuitState::Open;
+            self.engine.circuit_closed.store(false, Ordering::Release);
             circuit.half_open_successes = 0;
             circuit.half_open_in_flight = 0;
             circuit.opened_until = Some(Instant::now() + self.circuit_config.open_duration());
@@ -938,6 +1058,19 @@ impl Node {
         ))
     }
 
+    pub(crate) fn try_reserve(self: &Arc<Self>) -> Option<NodeReservation> {
+        if self.is_retired() {
+            return None;
+        }
+        let permit = self.capacity.capacity.try_acquire()?;
+        Some(NodeReservation {
+            node: Arc::clone(self),
+            permit: Some(permit),
+            suppress_release_hook: false,
+        })
+    }
+
+    #[cfg(test)]
     pub(crate) async fn reserve(self: Arc<Self>) -> Option<NodeReservation> {
         // Remove obsolete waiters promptly during repeated live edits, even if
         // a long-running request keeps every capacity permit busy.
@@ -954,7 +1087,8 @@ impl Node {
         };
         Some(NodeReservation {
             node: Arc::clone(&self),
-            permit,
+            permit: Some(permit),
+            suppress_release_hook: false,
         })
     }
 
@@ -1003,25 +1137,37 @@ impl Node {
         } else {
             0.0
         };
-        let ttft_ewma_ms = stats
+        let ttft_age = stats
             .ttft_updated_at
-            .filter(|updated| now.saturating_duration_since(*updated) <= stale_after)
-            .map(|_| stats.ttft_ewma_ms);
-        let tpot_fresh = stats
+            .map(|updated| now.saturating_duration_since(updated))
+            .filter(|age| *age <= stale_after);
+        let ttft_ewma_ms = ttft_age.map(|_| stats.ttft_ewma_ms);
+        let ttft_age_secs = ttft_age.map(|age| age.as_secs_f64());
+        let tpot_age = stats
             .tpot_updated_at
-            .is_some_and(|updated| now.saturating_duration_since(updated) <= stale_after);
-        let tpot_ewma_ms = tpot_fresh.then_some(stats.tpot_ewma_ms);
-        let base_tpot_ewma_ms = tpot_fresh.then_some(stats.base_tpot_ewma_ms);
+            .map(|updated| now.saturating_duration_since(updated))
+            .filter(|age| *age <= stale_after);
+        let tpot_ewma_ms = tpot_age.map(|_| stats.tpot_ewma_ms);
+        let base_tpot_ewma_ms = tpot_age.map(|_| stats.base_tpot_ewma_ms);
+        let tpot_age_secs = tpot_age.map(|age| age.as_secs_f64());
         let prefill_ms_per_token = stats
             .prefill_rate_updated_at
             .filter(|updated| now.saturating_duration_since(*updated) <= stale_after)
             .map(|_| stats.prefill_ms_per_token_ewma);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let typical_output_tokens = stats
+            .output_updated_at
+            .filter(|updated| now.saturating_duration_since(*updated) <= stale_after)
+            .map(|_| (stats.output_tokens_ewma.ceil() as usize).max(1));
         NodePhysicsStats {
             latency_ewma_ms,
             ttft_ewma_ms,
+            ttft_age_secs,
             tpot_ewma_ms,
             base_tpot_ewma_ms,
+            tpot_age_secs,
             prefill_ms_per_token,
+            typical_output_tokens,
             error_ewma_decayed,
             overload_backoff,
         }
@@ -1031,6 +1177,7 @@ impl Node {
         *self.capacity.workload.lock()
     }
 
+    #[cfg(test)]
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     pub(crate) fn typical_output_tokens(&self, stale_after: Duration) -> usize {
         let stats = self.engine.stats.lock();
@@ -1255,14 +1402,35 @@ impl Node {
 #[derive(Debug)]
 pub(crate) struct NodeReservation {
     node: Arc<Node>,
-    permit: CapacityPermit,
+    permit: Option<CapacityPermit>,
+    suppress_release_hook: bool,
 }
 
 impl NodeReservation {
-    pub(crate) fn try_commit(self, idle_notify: Arc<Notify>) -> Option<NodeLease> {
-        let Self { node, permit } = self;
-        let circuit_ticket = node.begin_circuit_request()?;
-        Some(NodeLease::new(node, permit, circuit_ticket, idle_notify))
+    pub(crate) fn suppress_release_hook(&mut self) {
+        self.suppress_release_hook = true;
+    }
+
+    pub(crate) fn try_commit(mut self, idle_notify: Arc<Notify>) -> Option<NodeLease> {
+        let circuit_ticket = self.node.begin_circuit_request()?;
+        let permit = self.permit.take()?;
+        Some(NodeLease::new(
+            Arc::clone(&self.node),
+            permit,
+            circuit_ticket,
+            idle_notify,
+        ))
+    }
+}
+
+impl Drop for NodeReservation {
+    fn drop(&mut self) {
+        if let Some(permit) = self.permit.take() {
+            drop(permit);
+            if !self.suppress_release_hook {
+                self.node.notify_capacity_released();
+            }
+        }
     }
 }
 
@@ -1576,6 +1744,7 @@ impl Drop for NodeLease {
         if half_open_released {
             self.node.notify_state_change();
         }
+        self.node.notify_capacity_released();
     }
 }
 
