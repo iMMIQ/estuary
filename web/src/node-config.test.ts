@@ -122,4 +122,26 @@ describe("node config mapping", () => {
     draft.models = [{ key: "chat", value: "model" }];
     expect(validateDraft(draft)).toEqual({});
   });
+
+  test("orinfer draft uses port 8088, /health, telemetry settings, and drops KV events", () => {
+    const draft = createDraft("orinfer");
+    draft.id = "orinfer-1";
+    draft.models = [{ key: "qwen", value: "qwen3.8-27b" }];
+    expect(draft.base_url).toBe("http://127.0.0.1:8088/v1");
+    expect(draft.health_path).toBe("/health");
+    expect(draft.provider.type).toBe("orinfer");
+    expect(draft.provider.kv_events).toBeNull();
+    expect(validateDraft(draft)).toEqual({});
+
+    draft.provider.kv_events = {
+      endpoint: "tcp://127.0.0.1:5557",
+      replay_endpoint: null,
+      topic: "kv-events",
+      reconnect_ms: 1000,
+      max_blocks: 1000,
+      max_directory_bytes: 1024 * 1024,
+      max_event_bytes: 1024,
+    };
+    expect(draftToConfig(draft).provider.kv_events).toBeNull();
+  });
 });

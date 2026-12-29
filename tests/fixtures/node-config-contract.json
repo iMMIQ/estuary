@@ -23,6 +23,46 @@
       "valid": true
     },
     {
+      "name": "default orinfer",
+      "changes": {
+        "provider.type": "orinfer"
+      },
+      "valid": true
+    },
+    {
+      "name": "orinfer invalid metrics path",
+      "changes": {
+        "provider.type": "orinfer",
+        "provider.metrics_path": "metrics"
+      },
+      "valid": false
+    },
+    {
+      "name": "orinfer monitor_interval_ms below minimum",
+      "changes": {
+        "provider.type": "orinfer",
+        "provider.monitor_interval_ms": 99
+      },
+      "valid": false
+    },
+    {
+      "name": "orinfer ignores unused vllm paths",
+      "changes": {
+        "provider.type": "orinfer",
+        "provider.version_path": "unused",
+        "provider.tokenize_path": "unused"
+      },
+      "valid": true
+    },
+    {
+      "name": "orinfer kv events rejected",
+      "changes": {
+        "provider.type": "orinfer",
+        "provider.kv_events": {}
+      },
+      "valid": false
+    },
+    {
       "name": "max_concurrency below minimum",
       "changes": {
         "max_concurrency": 0

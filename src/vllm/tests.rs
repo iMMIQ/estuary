@@ -1296,3 +1296,248 @@ async fn routing_tokenization_avoids_straggler_and_cools_down_failing_node() {
     slow_server.abort();
     fast_server.abort();
 }
+
+#[test]
+fn parse_orinfer_metrics_supports_step_level_and_legacy_expositions() {
+    let p2_body = b"# TYPE orinfer_requests_running gauge\n\
+orinfer_requests_running{model=\"qwen\"} 3\n\
+# TYPE orinfer_requests_waiting gauge\n\
+orinfer_requests_waiting{model=\"qwen\"} 2\n\
+# TYPE orinfer_kv_cache_usage_ratio gauge\n\
+orinfer_kv_cache_usage_ratio{model=\"qwen\"} 0.64\n\
+# TYPE orinfer_prompt_tokens_total counter\n\
+orinfer_prompt_tokens_total{model=\"qwen\"} 1000\n\
+# TYPE orinfer_cached_prompt_tokens_total counter\n\
+orinfer_cached_prompt_tokens_total{model=\"qwen\"} 750\n\
+# TYPE orinfer_generated_tokens_total counter\n\
+orinfer_generated_tokens_total{model=\"qwen\"} 200\n\
+# TYPE orinfer_prefill_tokens_total counter\n\
+orinfer_prefill_tokens_total{model=\"qwen\"} 1250\n\
+# TYPE orinfer_decode_tokens_total counter\n\
+orinfer_decode_tokens_total{model=\"qwen\"} 240\n\
+# TYPE orinfer_admission_deferrals_total counter\n\
+orinfer_admission_deferrals_total{model=\"qwen\"} 4\n\
+# TYPE orinfer_request_latency_seconds histogram\n\
+orinfer_request_latency_seconds_count{model=\"qwen\"} 12\n";
+    let snapshot = parse_orinfer_metrics(p2_body).unwrap();
+    assert_eq!(snapshot.running, 3);
+    assert_eq!(snapshot.waiting, 2);
+    assert_eq!(snapshot.kv_cache_usage, Some(0.64));
+    assert_eq!(
+        crate::node::sum_counter_kind(
+            &snapshot.counter_series,
+            crate::node::CounterKind::PromptTokens
+        ),
+        Some(1250.0)
+    );
+    assert_eq!(
+        crate::node::sum_counter_kind(
+            &snapshot.counter_series,
+            crate::node::CounterKind::GenerationTokens
+        ),
+        Some(240.0)
+    );
+    assert_eq!(
+        crate::node::sum_counter_kind(
+            &snapshot.counter_series,
+            crate::node::CounterKind::PrefixQueries
+        ),
+        Some(1000.0)
+    );
+    assert_eq!(
+        crate::node::sum_counter_kind(
+            &snapshot.counter_series,
+            crate::node::CounterKind::PrefixHits
+        ),
+        Some(750.0)
+    );
+    assert_eq!(
+        crate::node::sum_counter_kind(&snapshot.counter_series, crate::node::CounterKind::Requests),
+        Some(12.0)
+    );
+    assert_eq!(
+        crate::node::sum_counter_kind(
+            &snapshot.counter_series,
+            crate::node::CounterKind::Preemptions
+        ),
+        Some(4.0)
+    );
+
+    // Pre-P2 Orinfer exposition without step counters or KV ratio falls back cleanly.
+    let legacy_body = b"orinfer_requests_running{model=\"qwen\"} 1\n\
+orinfer_requests_waiting{model=\"qwen\"} 0\n\
+orinfer_prompt_tokens_total{model=\"qwen\"} 500\n\
+orinfer_cached_prompt_tokens_total{model=\"qwen\"} 250\n\
+orinfer_generated_tokens_total{model=\"qwen\"} 90\n\
+orinfer_request_latency_seconds_count{model=\"qwen\"} 5\n";
+    let legacy = parse_orinfer_metrics(legacy_body).unwrap();
+    assert_eq!(legacy.running, 1);
+    assert_eq!(legacy.waiting, 0);
+    assert_eq!(legacy.kv_cache_usage, None);
+    assert_eq!(
+        crate::node::sum_counter_kind(
+            &legacy.counter_series,
+            crate::node::CounterKind::PromptTokens
+        ),
+        Some(500.0)
+    );
+    assert_eq!(
+        crate::node::sum_counter_kind(
+            &legacy.counter_series,
+            crate::node::CounterKind::GenerationTokens
+        ),
+        Some(90.0)
+    );
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn orinfer_preflight_polling_and_restart_generation_tracking() {
+    let instance_seq = Arc::new(AtomicUsize::new(1));
+    let waiting_gauge = Arc::new(AtomicUsize::new(2));
+    let prompt_total = Arc::new(AtomicUsize::new(800));
+    let cached_total = Arc::new(AtomicUsize::new(600));
+    let ready_flag = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let lazy_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let router = Router::new()
+        .route(
+            "/health",
+            get({
+                let instance_seq = Arc::clone(&instance_seq);
+                let ready_flag = Arc::clone(&ready_flag);
+                let lazy_flag = Arc::clone(&lazy_flag);
+                move || async move {
+                    if lazy_flag.load(Ordering::Relaxed) {
+                        return (
+                            StatusCode::OK,
+                            Json(json!({
+                                "status": "ready",
+                                "service": "orinfer",
+                                "version": "0.4.2",
+                                "lazy_loading": true
+                            })),
+                        )
+                            .into_response();
+                    }
+                    let ready = ready_flag.load(Ordering::Relaxed);
+                    let status = if ready { "ready" } else { "starting" };
+                    let code = if ready {
+                        StatusCode::OK
+                    } else {
+                        StatusCode::SERVICE_UNAVAILABLE
+                    };
+                    (
+                        code,
+                        Json(json!({
+                            "status": status,
+                            "version": "0.4.2",
+                            "instance_id": format!("orinfer-inst-{}", instance_seq.load(Ordering::Relaxed)),
+                            "model": "qwen3.8-27b"
+                        })),
+                    )
+                        .into_response()
+                }
+            }),
+        )
+        .route(
+            "/metrics",
+            get({
+                let waiting_gauge = Arc::clone(&waiting_gauge);
+                let prompt_total = Arc::clone(&prompt_total);
+                let cached_total = Arc::clone(&cached_total);
+                move || async move {
+                    let waiting = waiting_gauge.load(Ordering::Relaxed);
+                    let prompt = prompt_total.load(Ordering::Relaxed);
+                    let cached = cached_total.load(Ordering::Relaxed);
+                    format!(
+                        "# TYPE orinfer_requests_running gauge\n\
+                         orinfer_requests_running{{model=\"qwen3.8-27b\"}} 4\n\
+                         # TYPE orinfer_requests_waiting gauge\n\
+                         orinfer_requests_waiting{{model=\"qwen3.8-27b\"}} {waiting}\n\
+                         # TYPE orinfer_kv_cache_usage_ratio gauge\n\
+                         orinfer_kv_cache_usage_ratio{{model=\"qwen3.8-27b\"}} 0.35\n\
+                         # TYPE orinfer_prompt_tokens_total counter\n\
+                         orinfer_prompt_tokens_total{{model=\"qwen3.8-27b\"}} {prompt}\n\
+                         # TYPE orinfer_cached_prompt_tokens_total counter\n\
+                         orinfer_cached_prompt_tokens_total{{model=\"qwen3.8-27b\"}} {cached}\n\
+                         # TYPE orinfer_decode_tokens_total counter\n\
+                         orinfer_decode_tokens_total{{model=\"qwen3.8-27b\"}} 120\n\
+                         # TYPE orinfer_request_latency_seconds_count counter\n\
+                         orinfer_request_latency_seconds_count{{model=\"qwen3.8-27b\"}} 3\n"
+                    )
+                }
+            }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+
+    let make_node = |id: &str| {
+        Node::from_config(&NodeConfig {
+            id: id.to_owned(),
+            base_url: format!("http://{addr}/v1"),
+            health_path: "/health".to_owned(),
+            models: HashMap::from([("qwen".to_owned(), "qwen3.8-27b".to_owned())]),
+            max_concurrency: 16,
+            provider: ProviderConfig {
+                kind: ProviderKind::Orinfer,
+                waiting_threshold: 4,
+                ..ProviderConfig::default()
+            },
+            ..NodeConfig::default()
+        })
+        .unwrap()
+    };
+
+    let client = test_client();
+    let node = make_node("orinfer-a");
+    assert_eq!(node.provider_state(), ProviderState::Checking);
+    preflight_vllm(&client, &node).await.unwrap();
+    assert_eq!(node.provider_state(), ProviderState::Ready);
+    let snap = node.snapshot();
+    assert_eq!(snap.provider, ProviderKind::Orinfer);
+    assert_eq!(snap.provider_version.as_deref(), Some("0.4.2"));
+    assert_eq!(snap.upstream_running, Some(4));
+    assert_eq!(snap.upstream_waiting, Some(2));
+    assert_eq!(snap.kv_cache_usage, Some(0.35));
+    assert_eq!(snap.prefix_cache_queries_total, Some(800.0));
+    assert_eq!(snap.prefix_cache_hits_total, Some(600.0));
+    assert_eq!(node.scheduling_load(), 6);
+    assert_eq!(node.fresh_vllm_waiting(), Some(2));
+
+    // A second scrape produces a counter delta and populates rolling 60s prefix cache hit rate.
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    prompt_total.store(1_200, Ordering::Relaxed);
+    cached_total.store(900, Ordering::Relaxed);
+    poll_node(&client, &node, false).await;
+    assert_eq!(node.snapshot().prefix_cache_hit_rate, Some(0.75));
+    let initial_gen = node.provider_generation();
+
+    // Same version + different instance_id signals an Orinfer process restart and bumps generation.
+    instance_seq.store(2, Ordering::Relaxed);
+    waiting_gauge.store(5, Ordering::Relaxed);
+    poll_node(&client, &node, true).await;
+    assert_eq!(node.provider_generation(), initial_gen + 1);
+    assert_eq!(node.fresh_vllm_waiting(), Some(5));
+    assert_eq!(node.snapshot().prefix_cache_hit_rate, None);
+
+    // Managed lazy-loading mode is rejected during preflight for provider.type = "orinfer".
+    lazy_flag.store(true, Ordering::Relaxed);
+    let err = preflight_vllm(&client, &make_node("orinfer-managed"))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("lazy-loading"), "{err}");
+
+    // Non-ready server is also rejected during preflight.
+    lazy_flag.store(false, Ordering::Relaxed);
+    ready_flag.store(false, Ordering::Relaxed);
+    assert!(
+        preflight_vllm(&client, &make_node("orinfer-starting"))
+            .await
+            .is_err()
+    );
+
+    server.abort();
+}

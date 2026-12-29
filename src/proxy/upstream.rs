@@ -12,7 +12,7 @@ use bytes::Bytes;
 use serde_json::{Map, Value};
 use tracing::{debug, warn};
 
-use crate::{error::GatewayError, server::AppState, time::micros};
+use crate::{config::ProviderKind, error::GatewayError, server::AppState, time::micros};
 
 use super::headers::{connection_header_names, should_forward_request_header};
 use super::response::{BufferedContext, buffered_success_response, proxy_error_response};
@@ -81,6 +81,7 @@ pub(super) async fn proxy_with_retries(
             selection.upstream_model.as_deref(),
             Some(&request.public_model),
             request.count_tokens,
+            node.provider().kind,
         )?;
         let response_mode =
             if request.count_tokens {
@@ -397,6 +398,32 @@ fn patch_field(object: &mut Map<String, Value>, key: &str, value: Option<Value>)
     }
 }
 
+fn remove_field(object: &mut Map<String, Value>, key: &str) -> PatchedField {
+    object
+        .remove(key)
+        .map_or(PatchedField::Unchanged, PatchedField::Replaced)
+}
+
+fn should_strip_for_orinfer(key: &str, value: &Value, count_tokens: bool) -> bool {
+    match key {
+        "cache_salt" | "priority" => true,
+        "return_mm_kwargs" => !count_tokens && matches!(value, Value::Null | Value::Bool(false)),
+        "add_generation_prompt" => matches!(value, Value::Null | Value::Bool(true)),
+        "continue_final_message" => matches!(value, Value::Null | Value::Bool(false)),
+        "min_p" => value.is_null() || value.as_f64() == Some(0.0),
+        _ => false,
+    }
+}
+
+const ORINFER_COMPAT_KEYS: [&str; 6] = [
+    "cache_salt",
+    "priority",
+    "return_mm_kwargs",
+    "add_generation_prompt",
+    "continue_final_message",
+    "min_p",
+];
+
 fn restore_field(object: &mut Map<String, Value>, key: &str, patched: PatchedField) {
     match patched {
         PatchedField::Unchanged => {}
@@ -411,16 +438,32 @@ fn restore_field(object: &mut Map<String, Value>, key: &str, patched: PatchedFie
 
 /// Serialize the upstream request body by splicing only the top-level `"model"`
 /// bytes when possible, or otherwise temporarily patching only top-level fields
-/// (`model`, `return_mm_kwargs`, `stream`) in place and restoring them
-/// afterwards, avoiding a full deep clone of large JSON prompts.
+/// (`model`, `return_mm_kwargs`, `stream`, `stream_options`, and strict-schema
+/// Orinfer router hints) in place and restoring them afterwards, avoiding a
+/// full deep clone of large JSON prompts.
 pub(super) fn mapped_body_in_place(
     original: &Bytes,
     parsed: Option<&mut Value>,
     upstream_model: Option<&str>,
     public_model: Option<&str>,
     count_tokens: bool,
+    provider_kind: ProviderKind,
 ) -> Result<Bytes, GatewayError> {
-    if (upstream_model == public_model || upstream_model.is_none()) && !count_tokens {
+    let needs_orinfer_strip = provider_kind == ProviderKind::Orinfer
+        && parsed
+            .as_deref()
+            .and_then(Value::as_object)
+            .is_some_and(|object| {
+                ORINFER_COMPAT_KEYS.iter().any(|key| {
+                    object
+                        .get(*key)
+                        .is_some_and(|value| should_strip_for_orinfer(key, value, count_tokens))
+                })
+            });
+    if (upstream_model == public_model || upstream_model.is_none())
+        && !count_tokens
+        && !needs_orinfer_strip
+    {
         return Ok(original.clone());
     }
     let value = parsed.ok_or(GatewayError::InvalidJson)?;
@@ -428,6 +471,7 @@ pub(super) fn mapped_body_in_place(
         GatewayError::InvalidRequest("JSON request body must be an object".to_owned())
     })?;
     if !count_tokens
+        && !needs_orinfer_strip
         && let Some(target_model) = upstream_model
         && let Some(patched) = replace_top_level_model_bytes(original, target_model)
     {
@@ -440,14 +484,34 @@ pub(super) fn mapped_body_in_place(
         count_tokens.then_some(false.into()),
     );
     let previous_stream = patch_field(object, "stream", count_tokens.then_some(false.into()));
+    let previous_stream_options = if count_tokens {
+        remove_field(object, "stream_options")
+    } else {
+        PatchedField::Unchanged
+    };
+    let mut stripped_orinfer = [const { PatchedField::Unchanged }; ORINFER_COMPAT_KEYS.len()];
+    if needs_orinfer_strip {
+        for (slot, key) in stripped_orinfer.iter_mut().zip(ORINFER_COMPAT_KEYS) {
+            if object
+                .get(key)
+                .is_some_and(|value| should_strip_for_orinfer(key, value, count_tokens))
+            {
+                *slot = remove_field(object, key);
+            }
+        }
+    }
 
     let encoded = serde_json::to_vec(&*object)
         .map(Bytes::from)
         .map_err(|_| GatewayError::Internal);
 
-    restore_field(object, "model", previous_model);
-    restore_field(object, "return_mm_kwargs", previous_mm);
+    for (patched, key) in stripped_orinfer.into_iter().zip(ORINFER_COMPAT_KEYS) {
+        restore_field(object, key, patched);
+    }
+    restore_field(object, "stream_options", previous_stream_options);
     restore_field(object, "stream", previous_stream);
+    restore_field(object, "return_mm_kwargs", previous_mm);
+    restore_field(object, "model", previous_model);
     encoded
 }
 
@@ -585,6 +649,25 @@ pub(super) fn mapped_body(
     public_model: Option<&str>,
     count_tokens: bool,
 ) -> Result<Bytes, GatewayError> {
+    mapped_body_for_provider(
+        original,
+        parsed,
+        upstream_model,
+        public_model,
+        count_tokens,
+        ProviderKind::Openai,
+    )
+}
+
+#[cfg(test)]
+pub(super) fn mapped_body_for_provider(
+    original: &Bytes,
+    parsed: Option<&Value>,
+    upstream_model: Option<&str>,
+    public_model: Option<&str>,
+    count_tokens: bool,
+    provider_kind: ProviderKind,
+) -> Result<Bytes, GatewayError> {
     let mut cloned = parsed.cloned();
     mapped_body_in_place(
         original,
@@ -592,5 +675,6 @@ pub(super) fn mapped_body(
         upstream_model,
         public_model,
         count_tokens,
+        provider_kind,
     )
 }

@@ -117,7 +117,7 @@ pub fn validate_node(node: &NodeConfig) -> Result<()> {
     );
 
     let provider = &node.provider;
-    if provider.kind != ProviderKind::Vllm {
+    if !provider.kind.has_telemetry() {
         ensure!(
             provider.kv_events.is_none(),
             "node {} provider.kv_events requires provider.type: vllm",
@@ -125,30 +125,44 @@ pub fn validate_node(node: &NodeConfig) -> Result<()> {
         );
         return Ok(());
     }
-    validate_vllm_provider(&node.id, &base, provider)
+    validate_telemetry_provider(&node.id, &base, provider)
 }
 
-fn validate_vllm_provider(
+fn validate_telemetry_provider(
     node_id: &str,
     base: &Url,
     provider: &super::ProviderConfig,
 ) -> Result<()> {
-    for (field, path) in [
-        ("version_path", &provider.version_path),
-        ("metrics_path", &provider.metrics_path),
-        ("tokenize_path", &provider.tokenize_path),
-    ] {
+    if provider.kind == ProviderKind::Vllm {
+        for (field, path) in [
+            ("version_path", &provider.version_path),
+            ("metrics_path", &provider.metrics_path),
+            ("tokenize_path", &provider.tokenize_path),
+        ] {
+            ensure!(
+                valid_provider_path(base, path),
+                "node {node_id} provider.{field} must start with '/' and stay on the upstream origin without query or fragment"
+            );
+        }
         ensure!(
-            valid_provider_path(base, path),
-            "node {node_id} provider.{field} must start with '/' and stay on the upstream origin without query or fragment"
+            (1..=MAX_TOKENIZE_CACHE_ENTRIES).contains(&provider.tokenize_cache_entries),
+            "node {node_id} provider integer limits are outside the supported range"
+        );
+    } else {
+        ensure!(
+            valid_provider_path(base, &provider.metrics_path),
+            "node {node_id} provider.metrics_path must start with '/' and stay on the upstream origin without query or fragment"
+        );
+        ensure!(
+            provider.kv_events.is_none(),
+            "node {node_id} provider.kv_events requires provider.type: vllm"
         );
     }
     ensure!(
         provider.monitor_interval_ms >= MIN_VLLM_MONITOR_INTERVAL_MS
             && provider.request_timeout_ms >= 1
             && provider.telemetry_stale_ms >= 1
-            && provider.waiting_threshold >= 1
-            && (1..=MAX_TOKENIZE_CACHE_ENTRIES).contains(&provider.tokenize_cache_entries),
+            && provider.waiting_threshold >= 1,
         "node {node_id} provider integer limits are outside the supported range"
     );
     ensure!(

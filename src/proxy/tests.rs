@@ -1,5 +1,6 @@
 use super::headers::{connection_header_names, should_forward_request_header};
-use super::upstream::mapped_body;
+use super::upstream::{mapped_body, mapped_body_for_provider, mapped_body_in_place};
+use crate::config::ProviderKind;
 use axum::http::{HeaderName, HeaderValue};
 use std::io;
 
@@ -358,4 +359,96 @@ fn model_alias_fast_splice_preserves_nested_model_keys_and_handles_edge_cases() 
     .unwrap();
     let esc_val: Value = serde_json::from_slice(&esc_patched).unwrap();
     assert_eq!(esc_val["model"], "upstream");
+}
+
+#[test]
+fn count_tokens_strips_stream_options_when_forcing_stream_false() {
+    let mut parsed = json!({
+        "model": "public",
+        "messages": [{"role": "user", "content": "count me"}],
+        "stream": true,
+        "stream_options": {"include_usage": true}
+    });
+    let original = Bytes::from(serde_json::to_vec(&parsed).unwrap());
+    let rendered = mapped_body_in_place(
+        &original,
+        Some(&mut parsed),
+        Some("upstream"),
+        Some("public"),
+        true,
+        ProviderKind::Orinfer,
+    )
+    .unwrap();
+    let rendered_val: Value = serde_json::from_slice(&rendered).unwrap();
+    assert_eq!(rendered_val["model"], "upstream");
+    assert_eq!(rendered_val["stream"], false);
+    assert_eq!(rendered_val["return_mm_kwargs"], false);
+    assert!(rendered_val.get("stream_options").is_none());
+    // Original parsed payload is restored in place for any subsequent retry.
+    assert_eq!(parsed["stream"], true);
+    assert_eq!(parsed["stream_options"]["include_usage"], true);
+}
+
+#[test]
+fn orinfer_strips_gateway_hints_only_and_restores_for_retries() {
+    let mut parsed = json!({
+        "model": "public",
+        "messages": [{"role": "user", "content": "hello"}],
+        "cache_salt": "tenant-1",
+        "priority": 1,
+        "add_generation_prompt": true,
+        "continue_final_message": false,
+        "min_p": 0.0,
+        "return_mm_kwargs": false
+    });
+    let original = Bytes::from(serde_json::to_vec(&parsed).unwrap());
+    let orinfer_body = mapped_body_in_place(
+        &original,
+        Some(&mut parsed),
+        Some("public"),
+        Some("public"),
+        false,
+        ProviderKind::Orinfer,
+    )
+    .unwrap();
+    let orinfer_val: Value = serde_json::from_slice(&orinfer_body).unwrap();
+    for stripped in [
+        "cache_salt",
+        "priority",
+        "add_generation_prompt",
+        "continue_final_message",
+        "min_p",
+        "return_mm_kwargs",
+    ] {
+        assert!(
+            orinfer_val.get(stripped).is_none(),
+            "expected {stripped} to be stripped for Orinfer"
+        );
+    }
+    // Restored in place so retrying onto a vLLM node keeps every field intact.
+    assert_eq!(parsed["cache_salt"], "tenant-1");
+    assert_eq!(parsed["priority"], 1);
+    assert_eq!(parsed["add_generation_prompt"], true);
+
+    // Non-default semantics (e.g., min_p > 0 or continue_final_message: true) are preserved
+    // so Orinfer rejects them explicitly rather than silently changing generation semantics.
+    let semantic = json!({
+        "model": "public",
+        "messages": [{"role": "user", "content": "hello"}],
+        "min_p": 0.1,
+        "continue_final_message": true
+    });
+    let semantic_bytes = Bytes::from(serde_json::to_vec(&semantic).unwrap());
+    let forwarded = mapped_body_for_provider(
+        &semantic_bytes,
+        Some(&semantic),
+        Some("public"),
+        Some("public"),
+        false,
+        ProviderKind::Orinfer,
+    )
+    .unwrap();
+    let forwarded_val: Value = serde_json::from_slice(&forwarded).unwrap();
+    assert_eq!(forwarded_val["min_p"], 0.1);
+    assert_eq!(forwarded_val["continue_final_message"], true);
 }

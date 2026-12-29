@@ -107,13 +107,22 @@ export function validateNodeConfig(config: NodeConfig): Record<string, string> {
     set("headers_from_env", "validation.headerInvalid");
 
   const { provider } = config;
-  if (provider.type !== "vllm") {
+  const hasTelemetry = provider.type === "vllm" || provider.type === "orinfer";
+  if (!hasTelemetry) {
     if (provider.kv_events !== null) set("kv_endpoint", "validation.kvProvider");
     return errors;
   }
 
-  for (const field of ["version_path", "metrics_path", "tokenize_path"] as const) {
-    if (!validProviderPath(base, provider[field])) set(field, "validation.pathSlash");
+  if (provider.type === "vllm") {
+    for (const field of ["version_path", "metrics_path", "tokenize_path"] as const) {
+      if (!validProviderPath(base, provider[field])) set(field, "validation.pathSlash");
+    }
+    if (!inBounds(provider.tokenize_cache_entries, NODE_INTEGER_LIMITS.tokenize_cache_entries))
+      set("tokenize_cache_entries", "validation.tokenizeEntries");
+  } else {
+    if (!validProviderPath(base, provider.metrics_path))
+      set("metrics_path", "validation.pathSlash");
+    if (provider.kv_events !== null) set("kv_endpoint", "validation.kvProvider");
   }
   if (!inBounds(provider.monitor_interval_ms, NODE_INTEGER_LIMITS.monitor_interval_ms))
     set("monitor_interval_ms", "validation.min100ms");
@@ -125,10 +134,8 @@ export function validateNodeConfig(config: NodeConfig): Record<string, string> {
     set("telemetry_stale_ms", "validation.telemetryInterval");
   if (!inBounds(provider.waiting_threshold, NODE_INTEGER_LIMITS.waiting_threshold))
     set("waiting_threshold", "validation.min1");
-  if (!inBounds(provider.tokenize_cache_entries, NODE_INTEGER_LIMITS.tokenize_cache_entries))
-    set("tokenize_cache_entries", "validation.tokenizeEntries");
 
-  const kv = provider.kv_events;
+  const kv = provider.type === "vllm" ? provider.kv_events : null;
   if (kv) {
     if (!validTcpEndpoint(kv.endpoint)) set("kv_endpoint", "validation.tcpEndpoint");
     if (kv.replay_endpoint !== null && !validTcpEndpoint(kv.replay_endpoint))

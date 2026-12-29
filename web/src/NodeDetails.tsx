@@ -14,7 +14,7 @@ import {
 import type { ReactNode } from "react";
 import { useTranslation } from "./i18n";
 import { metricNumber } from "./metric-series";
-import { effectiveCapability, effectiveModelMappings } from "./node-config";
+import { effectiveCapability, effectiveModelMappings, hasProviderTelemetry } from "./node-config";
 import type { DetailTab } from "./router";
 import type { NodeRecord } from "./types";
 import {
@@ -84,28 +84,36 @@ export function NodeDetails({
   const unavailable = t("common.unavailable");
   const runtime = node.runtime;
   const isVllm = node.config.provider.type === "vllm";
+  const isOrinfer = node.config.provider.type === "orinfer";
+  const hasTelemetry = hasProviderTelemetry(node.config.provider.type);
   const telemetry = node.admission.telemetry_fresh;
-  const running = isVllm
+  const running = hasTelemetry
     ? telemetry
       ? (runtime.upstream_running ?? unavailable)
       : unavailable
     : runtime.active;
-  const waiting = isVllm && telemetry ? (runtime.upstream_waiting ?? unavailable) : unavailable;
+  const waiting =
+    hasTelemetry && telemetry ? (runtime.upstream_waiting ?? unavailable) : unavailable;
   const modelMappings = effectiveModelMappings(node.config);
   const hasError = Boolean(
     runtime.provider_last_error || runtime.last_error || runtime.error_ewma > 0.05,
   );
+  const providerShort = isVllm ? "vLLM" : isOrinfer ? "Orinfer" : "OpenAI";
   const providerLabel = isVllm
     ? runtime.provider_version
       ? `vLLM ${runtime.provider_version}`
       : "vLLM"
-    : t("upstreams.openaiCompatible");
+    : isOrinfer
+      ? runtime.provider_version && runtime.provider_version !== "orinfer"
+        ? `Orinfer ${runtime.provider_version}`
+        : "Orinfer"
+      : t("upstreams.openaiCompatible");
   const loadPct =
     runtime.max_concurrency > 0
       ? Math.min(100, Math.round((runtime.active / runtime.max_concurrency) * 100))
       : 0;
   const kvPct =
-    isVllm && telemetry && runtime.kv_cache_usage != null
+    hasTelemetry && telemetry && runtime.kv_cache_usage != null
       ? Math.min(100, Math.round(runtime.kv_cache_usage * 100))
       : null;
 
@@ -217,7 +225,7 @@ export function NodeDetails({
         <div className="detail-live-card">
           <span>{t("details.kvUsage")}</span>
           <strong>
-            {isVllm
+            {hasTelemetry
               ? formatPercent(telemetry ? runtime.kv_cache_usage : null, unavailable)
               : unavailable}
           </strong>
@@ -290,30 +298,34 @@ export function NodeDetails({
               />
             </RuntimeCard>
 
-            <RuntimeCard title={`${t("details.provider")} (${isVllm ? "vLLM" : "OpenAI"})`}>
+            <RuntimeCard title={`${t("details.provider")} (${providerShort})`}>
               <DataRow
                 label={t("details.version")}
                 value={runtime.provider_version ?? unavailable}
               />
               <DataRow label={t("upstreams.runningWaiting")} value={`${running} / ${waiting}`} />
-              {isVllm && (
+              {hasTelemetry && (
                 <>
                   <DataRow
                     label={t("details.kvUsage")}
                     value={formatPercent(telemetry ? runtime.kv_cache_usage : null, unavailable)}
                   />
-                  <DataRow
-                    label={t("details.kvBlocks")}
-                    value={node.exact_kv_blocks.toLocaleString(locale)}
-                  />
-                  <DataRow
-                    label={t("details.kvDirectory")}
-                    value={
-                      node.exact_kv_authoritative
-                        ? t("details.authoritative")
-                        : t("details.approximate")
-                    }
-                  />
+                  {isVllm && (
+                    <>
+                      <DataRow
+                        label={t("details.kvBlocks")}
+                        value={node.exact_kv_blocks.toLocaleString(locale)}
+                      />
+                      <DataRow
+                        label={t("details.kvDirectory")}
+                        value={
+                          node.exact_kv_authoritative
+                            ? t("details.authoritative")
+                            : t("details.approximate")
+                        }
+                      />
+                    </>
+                  )}
                   <DataRow
                     label={t("details.telemetry")}
                     value={node.admission.telemetry_fresh ? t("details.fresh") : t("details.stale")}

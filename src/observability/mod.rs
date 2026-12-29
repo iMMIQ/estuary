@@ -317,7 +317,7 @@ impl Observability {
         let Some(series_lock) = self.get_or_create_scope(&self.nodes, &node.id, now) else {
             return;
         };
-        let is_vllm = node.provider == crate::config::ProviderKind::Vllm;
+        let is_vllm = node.provider.has_telemetry();
         let age = node
             .provider_telemetry_updated_unix_ms
             .map(|at| at_unix_ms.saturating_sub(at));
@@ -360,7 +360,7 @@ impl Observability {
         for (node, fresh) in nodes {
             pressure.upstream_active += node.active;
             pressure.capacity += node.max_concurrency;
-            let is_vllm = node.provider == crate::config::ProviderKind::Vllm;
+            let is_vllm = node.provider.has_telemetry();
             let age = node
                 .provider_telemetry_updated_unix_ms
                 .map(|at| at_unix_ms.saturating_sub(at));

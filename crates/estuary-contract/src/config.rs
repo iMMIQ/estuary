@@ -164,6 +164,15 @@ pub enum ProviderKind {
     #[default]
     Openai,
     Vllm,
+    Orinfer,
+}
+
+impl ProviderKind {
+    /// Whether Estuary actively polls upstream engine telemetry and enforces
+    /// provider readiness and waiting-watermark admission for this provider.
+    pub const fn has_telemetry(self) -> bool {
+        matches!(self, Self::Vllm | Self::Orinfer)
+    }
 }
 
 #[cfg_attr(feature = "config-contract", derive(ts_rs::TS))]

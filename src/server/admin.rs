@@ -326,8 +326,7 @@ pub(super) fn admin_admission_snapshot(
     snapshot: &NodeSnapshot,
 ) -> AdminAdmissionSnapshot {
     let fresh_waiting = node.fresh_vllm_waiting();
-    let telemetry_fresh =
-        node.provider().kind != crate::config::ProviderKind::Vllm || fresh_waiting.is_some();
+    let telemetry_fresh = !node.provider().kind.has_telemetry() || fresh_waiting.is_some();
     let waiting_watermark_blocked =
         fresh_waiting.is_some_and(|waiting| waiting >= node.provider().waiting_threshold);
     let routable = node.is_routable();

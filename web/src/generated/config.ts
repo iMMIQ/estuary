@@ -31,7 +31,7 @@ export type ProviderConfig = {
 
 export type ModelCapabilityConfig = { multimodal: boolean };
 
-export type ProviderKind = "openai" | "vllm";
+export type ProviderKind = "openai" | "vllm" | "orinfer";
 
 export type VllmKvEventsConfig = {
   endpoint: string;

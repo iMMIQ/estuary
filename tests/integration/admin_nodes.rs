@@ -747,3 +747,207 @@ async fn validates_and_manages_ip_connection_limits() {
         StatusCode::OK
     );
 }
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn orinfer_node_preflight_register_proxy_and_observability() {
+    let upstream = TestServer::spawn(
+        Router::new()
+            .route(
+                "/health",
+                get(|| async {
+                    Json(json!({
+                        "status": "ready",
+                        "version": "0.4.2",
+                        "instance_id": "orinfer-e2e-1",
+                        "model": "qwen3.8-27b"
+                    }))
+                }),
+            )
+            .route(
+                "/metrics",
+                get(|| async {
+                    "# TYPE orinfer_requests_running gauge\n\
+                     orinfer_requests_running{model=\"qwen3.8-27b\"} 2\n\
+                     # TYPE orinfer_requests_waiting gauge\n\
+                     orinfer_requests_waiting{model=\"qwen3.8-27b\"} 1\n\
+                     # TYPE orinfer_kv_cache_usage_ratio gauge\n\
+                     orinfer_kv_cache_usage_ratio{model=\"qwen3.8-27b\"} 0.45\n\
+                     # TYPE orinfer_prompt_tokens_total counter\n\
+                     orinfer_prompt_tokens_total{model=\"qwen3.8-27b\"} 200\n\
+                     # TYPE orinfer_cached_prompt_tokens_total counter\n\
+                     orinfer_cached_prompt_tokens_total{model=\"qwen3.8-27b\"} 150\n\
+                     # TYPE orinfer_decode_tokens_total counter\n\
+                     orinfer_decode_tokens_total{model=\"qwen3.8-27b\"} 64\n\
+                     # TYPE orinfer_request_latency_seconds_count counter\n\
+                     orinfer_request_latency_seconds_count{model=\"qwen3.8-27b\"} 4\n"
+                }),
+            )
+            .route(
+                "/v1/chat/completions/render",
+                axum::routing::post(|Json(body): Json<Value>| async move {
+                    // Mimic Orinfer's strict stream_options & gateway-hint validation.
+                    if body.get("stream") == Some(&json!(false))
+                        && body.get("stream_options").is_some()
+                    {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({"error": {"message": "stream_options: Requires stream=true"}})),
+                        );
+                    }
+                    if body.get("cache_salt").is_some() || body.get("priority").is_some() {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({"error": {"message": "unknown field"}})),
+                        );
+                    }
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "model": "qwen3.8-27b",
+                            "token_ids": [10, 20, 30, 40, 50],
+                            "token_count": 5,
+                            "multimodal": false
+                        })),
+                    )
+                }),
+            )
+            .route(
+                "/v1/chat/completions",
+                axum::routing::post(|Json(body): Json<Value>| async move {
+                    for forbidden in ["cache_salt", "priority", "min_p"] {
+                        if body.get(forbidden).is_some() {
+                            return (
+                                StatusCode::BAD_REQUEST,
+                                Json(json!({"error": {"message": format!("unknown field `{forbidden}`")}})),
+                            );
+                        }
+                    }
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "id": "chatcmpl-orinfer-1",
+                            "object": "chat.completion",
+                            "created": 1,
+                            "model": body["model"],
+                            "choices": [{
+                                "index": 0,
+                                "message": {"role": "assistant", "content": "Hello from Orinfer"},
+                                "finish_reason": "stop"
+                            }],
+                            "usage": {
+                                "prompt_tokens": 20,
+                                "completion_tokens": 5,
+                                "total_tokens": 25,
+                                "prompt_tokens_details": {"cached_tokens": 12},
+                                "completion_tokens_details": {"reasoning_tokens": 0}
+                            },
+                            "metrics": {
+                                "queue_time_ms": 1.5,
+                                "time_to_first_token_ms": 18.0,
+                                "generation_time_ms": 40.0,
+                                "mean_itl_ms": 10.0
+                            }
+                        })),
+                    )
+                }),
+            ),
+    )
+    .await;
+
+    let mut settings = Settings::default();
+    settings.health.timeout_ms = 500;
+    let gateway = Gateway::build(settings).unwrap();
+    let public = TestServer::spawn(gateway.public_router()).await;
+    let admin = TestServer::spawn(gateway.admin_router()).await;
+    let client = client();
+
+    let orinfer_node = NodeConfig {
+        id: "orinfer-edge-1".to_owned(),
+        base_url: format!("{}/v1", upstream.base_url),
+        health_path: "/health".to_owned(),
+        models: std::collections::HashMap::from([("qwen".to_owned(), "qwen3.8-27b".to_owned())]),
+        max_concurrency: 16,
+        provider: estuary::config::ProviderConfig {
+            kind: estuary::config::ProviderKind::Orinfer,
+            ..estuary::config::ProviderConfig::default()
+        },
+        ..NodeConfig::default()
+    };
+
+    let preflight = client
+        .post(admin.url("/admin/api/nodes/preflight"))
+        .json(&orinfer_node)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(preflight.status(), StatusCode::OK);
+    let preflight_json: Value = preflight.json().await.unwrap();
+    assert_eq!(preflight_json["ok"], true);
+    assert_eq!(preflight_json["runtime"]["provider"], "orinfer");
+    assert_eq!(preflight_json["runtime"]["provider_version"], "0.4.2");
+    assert_eq!(preflight_json["runtime"]["upstream_running"], 2);
+    assert_eq!(preflight_json["runtime"]["upstream_waiting"], 1);
+    assert_eq!(preflight_json["runtime"]["kv_cache_usage"], 0.45);
+
+    let created = client
+        .post(admin.url("/admin/api/nodes"))
+        .json(&orinfer_node)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created_json: Value = created.json().await.unwrap();
+    assert_eq!(created_json["admission"]["telemetry_fresh"], true);
+
+    // Anthropic /v1/messages/count_tokens with stream=true succeeds against strict Orinfer /render.
+    let counted = client
+        .post(public.url("/v1/messages/count_tokens"))
+        .json(&json!({
+            "model": "qwen",
+            "messages": [{"role": "user", "content": "hi"}],
+            "stream": true,
+            "cache_salt": "strip-me"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(counted.status(), StatusCode::OK);
+    let counted_json: Value = counted.json().await.unwrap();
+    assert_eq!(counted_json["input_tokens"], 5);
+
+    // Bridged Anthropic /v1/messages strips router hints and relays Orinfer response + cache usage.
+    let message = client
+        .post(public.url("/v1/messages"))
+        .json(&json!({
+            "model": "qwen",
+            "max_tokens": 64,
+            "messages": [{"role": "user", "content": "hi"}],
+            "cache_salt": "strip-me",
+            "priority": 2,
+            "min_p": 0.0
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(message.status(), StatusCode::OK);
+    let message_json: Value = message.json().await.unwrap();
+    assert_eq!(message_json["content"][0]["text"], "Hello from Orinfer");
+    assert_eq!(message_json["usage"]["cache_read_input_tokens"], 12);
+    assert_eq!(message_json["usage"]["input_tokens"], 8);
+    assert_eq!(message_json["usage"]["output_tokens"], 5);
+
+    let obs: Value = client
+        .get(admin.url("/admin/api/observability?scope=node&id=orinfer-edge-1&window=60"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(obs["selected"]["pressure"]["provider_nodes"], 1);
+    assert_eq!(obs["selected"]["pressure"]["fresh_nodes"], 1);
+    assert_eq!(obs["selected"]["pressure"]["running"], 2);
+    assert_eq!(obs["selected"]["pressure"]["waiting"], 1);
+    assert_eq!(obs["selected"]["pressure"]["kv_usage"], 0.45);
+}

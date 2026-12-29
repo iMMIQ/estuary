@@ -20,6 +20,9 @@ import {
   draftToConfig,
   draftWildcardCapability,
   effectiveModelMappings,
+  hasProviderTelemetry,
+  ORINFER_DEFAULT_BASE_URL,
+  ORINFER_DEFAULT_HEALTH_PATH,
   recordToDraft,
   shouldClearApiKey,
   validateDraft,
@@ -173,14 +176,29 @@ export function NodeEditor({
 
   const setProvider = (kind: ProviderKind | null) => {
     if (!kind) return;
-    update((current) => ({
-      ...current,
-      provider: {
-        ...current.provider,
-        type: kind,
-        kv_events: kind === "openai" ? null : current.provider.kv_events,
-      },
-    }));
+    update((current) => {
+      let baseUrl = current.base_url;
+      let healthPath = current.health_path;
+      if (!isEdit) {
+        if (kind === "orinfer") {
+          if (baseUrl === defaults.editor.base_url) baseUrl = ORINFER_DEFAULT_BASE_URL;
+          if (healthPath === defaults.editor.health_path) healthPath = ORINFER_DEFAULT_HEALTH_PATH;
+        } else if (current.provider.type === "orinfer") {
+          if (baseUrl === ORINFER_DEFAULT_BASE_URL) baseUrl = defaults.editor.base_url;
+          if (healthPath === ORINFER_DEFAULT_HEALTH_PATH) healthPath = defaults.editor.health_path;
+        }
+      }
+      return {
+        ...current,
+        base_url: baseUrl,
+        health_path: healthPath,
+        provider: {
+          ...current.provider,
+          type: kind,
+          kv_events: kind === "vllm" ? current.provider.kv_events : null,
+        },
+      };
+    });
   };
 
   const toggleKv = () =>
@@ -310,6 +328,7 @@ export function NodeEditor({
                     required
                     data={[
                       { value: "vllm", label: "vLLM 0.25+" },
+                      { value: "orinfer", label: "Orinfer" },
                       { value: "openai", label: t("upstreams.openaiCompatible") },
                     ]}
                     value={draft.provider.type}
@@ -374,25 +393,29 @@ export function NodeEditor({
                     }
                   />
                   {draft.provider.type === "vllm" && (
+                    <TextInput
+                      label={t("editor.versionPath")}
+                      value={draft.provider.version_path}
+                      error={errorText(errors.version_path)}
+                      onChange={(event) => updateProvider("version_path", event.target.value)}
+                    />
+                  )}
+                  {hasProviderTelemetry(draft.provider.type) && (
                     <>
-                      <TextInput
-                        label={t("editor.versionPath")}
-                        value={draft.provider.version_path}
-                        error={errorText(errors.version_path)}
-                        onChange={(event) => updateProvider("version_path", event.target.value)}
-                      />
                       <TextInput
                         label={t("editor.metricsPath")}
                         value={draft.provider.metrics_path}
                         error={errorText(errors.metrics_path)}
                         onChange={(event) => updateProvider("metrics_path", event.target.value)}
                       />
-                      <TextInput
-                        label={t("editor.tokenizePath")}
-                        value={draft.provider.tokenize_path}
-                        error={errorText(errors.tokenize_path)}
-                        onChange={(event) => updateProvider("tokenize_path", event.target.value)}
-                      />
+                      {draft.provider.type === "vllm" && (
+                        <TextInput
+                          label={t("editor.tokenizePath")}
+                          value={draft.provider.tokenize_path}
+                          error={errorText(errors.tokenize_path)}
+                          onChange={(event) => updateProvider("tokenize_path", event.target.value)}
+                        />
+                      )}
                       <NumberInput
                         label={t("editor.monitorInterval")}
                         {...integerBounds("provider.monitor_interval_ms")}
@@ -421,16 +444,18 @@ export function NodeEditor({
                         error={errorText(errors.waiting_threshold)}
                         onChange={(value) => updateProvider("waiting_threshold", numeric(value))}
                       />
-                      <NumberInput
-                        label={t("editor.tokenizeEntries")}
-                        {...integerBounds("provider.tokenize_cache_entries")}
-                        allowDecimal={false}
-                        value={draft.provider.tokenize_cache_entries}
-                        error={errorText(errors.tokenize_cache_entries)}
-                        onChange={(value) =>
-                          updateProvider("tokenize_cache_entries", numeric(value))
-                        }
-                      />
+                      {draft.provider.type === "vllm" && (
+                        <NumberInput
+                          label={t("editor.tokenizeEntries")}
+                          {...integerBounds("provider.tokenize_cache_entries")}
+                          allowDecimal={false}
+                          value={draft.provider.tokenize_cache_entries}
+                          error={errorText(errors.tokenize_cache_entries)}
+                          onChange={(value) =>
+                            updateProvider("tokenize_cache_entries", numeric(value))
+                          }
+                        />
+                      )}
                     </>
                   )}
                 </div>
@@ -602,7 +627,11 @@ export function NodeEditor({
                   className="review-row"
                   label={t("editor.provider")}
                   value={
-                    draft.provider.type === "vllm" ? "vLLM 0.25+" : t("upstreams.openaiCompatible")
+                    draft.provider.type === "vllm"
+                      ? "vLLM 0.25+"
+                      : draft.provider.type === "orinfer"
+                        ? "Orinfer"
+                        : t("upstreams.openaiCompatible")
                   }
                 />
                 <DataRow
@@ -656,7 +685,11 @@ export function NodeEditor({
                   <p>
                     {t("editor.connectionPassed", {
                       provider:
-                        preflight.runtime.provider === "vllm" ? "vLLM" : "OpenAI-compatible",
+                        preflight.runtime.provider === "vllm"
+                          ? "vLLM"
+                          : preflight.runtime.provider === "orinfer"
+                            ? "Orinfer"
+                            : "OpenAI-compatible",
                     })}
                   </p>
                   <div className="preflight-checks">

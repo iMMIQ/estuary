@@ -1,5 +1,6 @@
 import { type TranslateFn, useTranslation } from "./i18n";
 import { metricNumber } from "./metric-series";
+import { hasProviderTelemetry } from "./node-config";
 import type { NodeRecord } from "./types";
 
 export const isDraining = (node: NodeRecord) => node.runtime.lifecycle === "draining";
@@ -53,8 +54,9 @@ export function formatRate(value: number | null | undefined, locale: string): st
 }
 
 export function summarizeVllm(nodes: NodeRecord[]) {
-  const vllm = nodes.filter((node) => node.config.provider.type === "vllm");
-  const fresh = vllm.filter((node) => node.admission.telemetry_fresh);
+  const telemetryNodes = nodes.filter((node) => hasProviderTelemetry(node.config.provider.type));
+  const vllmOnly = nodes.filter((node) => node.config.provider.type === "vllm");
+  const fresh = telemetryNodes.filter((node) => node.admission.telemetry_fresh);
   const sum = (read: (node: NodeRecord) => number | null) => {
     const values = fresh
       .map(read)
@@ -62,10 +64,11 @@ export function summarizeVllm(nodes: NodeRecord[]) {
     return values.length ? values.reduce((total, value) => total + value, 0) : null;
   };
   return {
-    nodes: vllm.length,
+    nodes: vllmOnly.length,
     preemptions: sum((node) => node.runtime.preemptions_total),
-    exactReady: vllm.filter((node) => node.exact_kv_authoritative).length,
-    waitingBlocked: vllm.filter((node) => node.admission.waiting_watermark_blocked).length,
+    exactReady: vllmOnly.filter((node) => node.exact_kv_authoritative).length,
+    waitingBlocked: telemetryNodes.filter((node) => node.admission.waiting_watermark_blocked)
+      .length,
     kvPressure: fresh.filter((node) => (node.runtime.kv_cache_usage ?? 0) >= 0.9).length,
   };
 }

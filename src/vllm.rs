@@ -126,7 +126,7 @@ impl VllmManager {
         let cache_entries = scheduler
             .nodes()
             .iter()
-            .filter(|node| node.provider().kind == ProviderKind::Vllm)
+            .filter(|node| node.provider().kind.has_telemetry())
             .map(|node| node.provider().tokenize_cache_entries)
             .max()
             .unwrap_or(1);
@@ -168,7 +168,7 @@ impl VllmManager {
             .scheduler
             .nodes()
             .into_iter()
-            .filter(|node| node.provider().kind == ProviderKind::Vllm)
+            .filter(|node| node.provider().kind.has_telemetry())
             .map(|node| (node.id().to_owned(), node))
             .collect::<HashMap<_, _>>();
         let stale = tasks
@@ -244,7 +244,9 @@ impl VllmManager {
             self.scheduler.state_notifier(),
             receiver.clone(),
         ))];
-        if let Some(config) = node.provider().kv_events.clone() {
+        if node.provider().kind == ProviderKind::Vllm
+            && let Some(config) = node.provider().kv_events.clone()
+        {
             let event_node = Arc::clone(&node);
             handles.push(tokio::spawn(async move {
                 run_event_supervisor(event_node, exact_cache, prefix, config, receiver).await;

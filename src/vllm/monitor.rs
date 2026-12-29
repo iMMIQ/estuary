@@ -76,6 +76,14 @@ pub(super) async fn run_node_monitor(
 }
 
 pub(super) async fn poll_node(client: &Client, node: &Arc<Node>, check_version: bool) {
+    match node.provider().kind {
+        ProviderKind::Vllm => poll_vllm_node(client, node, check_version).await,
+        ProviderKind::Orinfer => poll_orinfer_node(client, node, check_version).await,
+        ProviderKind::Openai => {}
+    }
+}
+
+async fn poll_vllm_node(client: &Client, node: &Arc<Node>, check_version: bool) {
     if check_version || node.provider_state() == ProviderState::Checking {
         match fetch_version(client, node).await {
             Ok(raw) if is_supported_vllm_version(&raw) => {
@@ -120,18 +128,236 @@ pub(super) async fn poll_node(client: &Client, node: &Arc<Node>, check_version: 
     }
 }
 
+async fn poll_orinfer_node(client: &Client, node: &Arc<Node>, check_health: bool) {
+    if check_health || node.provider_state() == ProviderState::Checking {
+        match fetch_orinfer_health(client, node).await {
+            Ok(identity) => {
+                if node.provider_state() != ProviderState::Ready {
+                    info!(
+                        node = node.id(),
+                        version = %identity.version,
+                        "Orinfer provider is ready"
+                    );
+                }
+                node.record_provider_ready(identity.version, identity.instance_id);
+            }
+            Err(error) => {
+                let changed =
+                    node.record_provider_telemetry_error(format!("health probe failed: {error}"));
+                if changed && node.provider_state() != ProviderState::Ready {
+                    warn!(node = node.id(), error = %error, "Orinfer readiness check failed; node remains out of rotation");
+                } else {
+                    debug!(node = node.id(), error = %error, "Orinfer health probe failed");
+                }
+                if node.provider_state() != ProviderState::Ready {
+                    return;
+                }
+            }
+        }
+    }
+
+    if node.provider_state() != ProviderState::Ready {
+        return;
+    }
+    match fetch_orinfer_metrics(client, node).await {
+        Ok(telemetry) => node.record_vllm_metrics(telemetry),
+        Err(error) => {
+            node.record_provider_telemetry_error(format!("metrics scrape failed: {error}"));
+            debug!(node = node.id(), error = %error, "Orinfer metrics scrape failed");
+        }
+    }
+}
+
 pub async fn preflight_vllm(client: &Client, node: &Arc<Node>) -> Result<()> {
-    if node.provider().kind != ProviderKind::Vllm {
-        return Ok(());
+    match node.provider().kind {
+        ProviderKind::Openai => Ok(()),
+        ProviderKind::Vllm => {
+            let raw = fetch_version(client, node).await?;
+            if !is_supported_vllm_version(&raw) {
+                bail!("vLLM {raw} is unsupported; Estuary requires >= {MIN_VLLM_VERSION_DISPLAY}");
+            }
+            node.record_vllm_ready(raw);
+            let telemetry = fetch_metrics(client, node).await?;
+            node.record_vllm_metrics(telemetry);
+            Ok(())
+        }
+        ProviderKind::Orinfer => {
+            let identity = fetch_orinfer_health(client, node).await?;
+            node.record_provider_ready(identity.version, identity.instance_id);
+            let telemetry = fetch_orinfer_metrics(client, node).await?;
+            node.record_vllm_metrics(telemetry);
+            Ok(())
+        }
     }
-    let raw = fetch_version(client, node).await?;
-    if !is_supported_vllm_version(&raw) {
-        bail!("vLLM {raw} is unsupported; Estuary requires >= {MIN_VLLM_VERSION_DISPLAY}");
+}
+
+#[derive(Debug)]
+struct OrinferIdentity {
+    version: String,
+    instance_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct OrinferHealthResponse {
+    status: Option<String>,
+    version: Option<String>,
+    instance_id: Option<String>,
+    lazy_loading: Option<bool>,
+    frontend_assets: Option<serde_json::Value>,
+}
+
+async fn fetch_orinfer_health(client: &Client, node: &Node) -> Result<OrinferIdentity> {
+    let response = node
+        .apply_headers(
+            client
+                .get(node.health_url().clone())
+                .timeout(Duration::from_millis(node.provider().request_timeout_ms)),
+        )
+        .send()
+        .await?
+        .error_for_status()?;
+    if response
+        .content_length()
+        .is_some_and(|length| length > MAX_MANAGEMENT_BODY_BYTES as u64)
+    {
+        bail!("Orinfer health response is too large");
     }
-    node.record_vllm_ready(raw);
-    let telemetry = fetch_metrics(client, node).await?;
-    node.record_vllm_metrics(telemetry);
-    Ok(())
+    let body = read_bounded_response(response, "Orinfer health response").await?;
+    let health: OrinferHealthResponse =
+        serde_json::from_slice(&body).context("invalid Orinfer /health JSON")?;
+    let Some(status) = health.status.as_deref() else {
+        bail!("Orinfer health response is missing status; configure health_path to \"/health\"");
+    };
+    if status != "ready" {
+        bail!("Orinfer node is not ready (status={status:?})");
+    }
+    if health.lazy_loading == Some(true) {
+        bail!(
+            "Orinfer managed lazy-loading server does not expose /metrics; use single-model `orinfer serve <model_dir>` or provider.type = \"openai\""
+        );
+    }
+    let version = health
+        .version
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map_or_else(|| "orinfer".to_owned(), str::to_owned);
+    let instance_id = health
+        .instance_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            health
+                .frontend_assets
+                .as_ref()
+                .and_then(|assets| serde_json::to_vec(assets).ok())
+                .map(|bytes| blake3::hash(&bytes).to_hex().to_string())
+        });
+    Ok(OrinferIdentity {
+        version,
+        instance_id,
+    })
+}
+
+async fn fetch_orinfer_metrics(client: &Client, node: &Node) -> Result<VllmMetricsSnapshot> {
+    let body = management_get(client, node, &node.provider().metrics_path).await?;
+    parse_orinfer_metrics(&body)
+}
+
+/// Parse scalar `orinfer_*` gauges and counters from Orinfer's Prometheus
+/// exposition endpoint into Estuary's unified provider telemetry snapshot.
+pub(super) fn parse_orinfer_metrics(body: &[u8]) -> Result<VllmMetricsSnapshot> {
+    let text = std::str::from_utf8(body).context("invalid UTF-8 in Prometheus exposition")?;
+    let mut running = None;
+    let mut waiting = None;
+    let mut kv_usage = None;
+    let mut step_prompt = Vec::new();
+    let mut done_prompt = Vec::new();
+    let mut step_gen = Vec::new();
+    let mut done_gen = Vec::new();
+    let mut other = Vec::new();
+
+    for line in text.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((metric, labels, value)) = parse_sample_line(line) else {
+            continue;
+        };
+        let Some(suffix) = metric.strip_prefix("orinfer_") else {
+            continue;
+        };
+        match suffix {
+            "requests_running" => running = Some(running.unwrap_or(0.0) + value),
+            "requests_waiting" => waiting = Some(waiting.unwrap_or(0.0) + value),
+            "kv_cache_usage_ratio" if value.is_finite() => {
+                kv_usage = Some(kv_usage.unwrap_or(0.0_f64).max(value));
+            }
+            _ if !value.is_finite() || value < 0.0 => {}
+            "prefill_tokens_total" => {
+                push_counter(&mut step_prompt, CounterKind::PromptTokens, labels, value);
+            }
+            "prompt_tokens_total" => {
+                push_counter(&mut done_prompt, CounterKind::PromptTokens, labels, value);
+                push_counter(&mut other, CounterKind::PrefixQueries, labels, value);
+            }
+            "cached_prompt_tokens_total" => {
+                push_counter(&mut other, CounterKind::PrefixHits, labels, value);
+            }
+            "decode_tokens_total" => {
+                push_counter(&mut step_gen, CounterKind::GenerationTokens, labels, value);
+            }
+            "generated_tokens_total" => {
+                push_counter(&mut done_gen, CounterKind::GenerationTokens, labels, value);
+            }
+            "request_latency_seconds_count" => {
+                push_counter(&mut other, CounterKind::Requests, labels, value);
+            }
+            "admission_deferrals_total" => {
+                push_counter(&mut other, CounterKind::Preemptions, labels, value);
+            }
+            _ => {}
+        }
+    }
+
+    let running = finite_count(running.ok_or_else(|| anyhow!("running metric is missing"))?)?;
+    let waiting = finite_count(waiting.ok_or_else(|| anyhow!("waiting metric is missing"))?)?;
+    let kv_cache_usage = kv_usage.map(|value| value.clamp(0.0, 1.0));
+    let prompt = if step_prompt.is_empty() {
+        done_prompt
+    } else {
+        step_prompt
+    };
+    let generation = if step_gen.is_empty() {
+        done_gen
+    } else {
+        step_gen
+    };
+    let counter_series = prompt
+        .into_iter()
+        .chain(generation)
+        .chain(other)
+        .take(512)
+        .collect();
+    Ok(VllmMetricsSnapshot {
+        counter_series,
+        running,
+        waiting,
+        kv_cache_usage,
+    })
+}
+
+fn push_counter(target: &mut Vec<ProviderCounter>, kind: CounterKind, labels: &str, value: f64) {
+    if target.len() < 512 {
+        let key = format!(
+            "{}:{}",
+            kind as usize,
+            blake3::hash(labels.as_bytes()).to_hex()
+        );
+        target.push(ProviderCounter { key, kind, value });
+    }
 }
 
 #[derive(Deserialize)]

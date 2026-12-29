@@ -11,6 +11,13 @@ import type {
 
 export type DraftErrors = Record<string, string>;
 
+export const ORINFER_DEFAULT_BASE_URL = "http://127.0.0.1:8088/v1";
+export const ORINFER_DEFAULT_HEALTH_PATH = "/health";
+
+export function hasProviderTelemetry(kind: ProviderKind): boolean {
+  return kind === "vllm" || kind === "orinfer";
+}
+
 export function pairsToRecord(pairs: Pair[]): Record<string, string> {
   return Object.fromEntries(
     pairs
@@ -55,12 +62,21 @@ function modelPairs(node: NodeRecord): Pair[] {
 }
 
 export function createDraft(kind: ProviderKind = "vllm"): NodeDraft {
+  const base = structuredClone(defaults.editor);
+  if (kind === "orinfer") {
+    base.base_url = ORINFER_DEFAULT_BASE_URL;
+    base.health_path = ORINFER_DEFAULT_HEALTH_PATH;
+  }
   return {
-    ...structuredClone(defaults.editor),
+    ...base,
     api_key: "",
     preserve_api_key: false,
     models: [{ key: "", value: "" }],
-    provider: { ...structuredClone(defaults.editor.provider), type: kind },
+    provider: {
+      ...structuredClone(defaults.editor.provider),
+      type: kind,
+      kv_events: kind === "vllm" ? structuredClone(defaults.editor.provider.kv_events) : null,
+    },
   };
 }
 

@@ -73,6 +73,7 @@ struct ProviderRuntime {
     counters: telemetry::Tracker,
     state: ProviderState,
     version: Option<String>,
+    instance_id: Option<String>,
     running: usize,
     waiting: usize,
     kv_cache_usage: Option<f64>,
@@ -91,11 +92,13 @@ impl ProviderRuntime {
     fn new(kind: ProviderKind) -> Self {
         Self {
             counters: telemetry::Tracker::default(),
-            state: match kind {
-                ProviderKind::Openai => ProviderState::Generic,
-                ProviderKind::Vllm => ProviderState::Checking,
+            state: if kind.has_telemetry() {
+                ProviderState::Checking
+            } else {
+                ProviderState::Generic
             },
             version: None,
+            instance_id: None,
             running: 0,
             waiting: 0,
             kv_cache_usage: None,
@@ -399,10 +402,13 @@ impl Node {
             weight: config.weight,
             headers,
             provider_runtime: Mutex::new(ProviderRuntime::new(config.provider.kind)),
-            provider_state_fast: AtomicU8::new(encode_provider_state(match config.provider.kind {
-                ProviderKind::Openai => ProviderState::Generic,
-                ProviderKind::Vllm => ProviderState::Checking,
-            })),
+            provider_state_fast: AtomicU8::new(encode_provider_state(
+                if config.provider.kind.has_telemetry() {
+                    ProviderState::Checking
+                } else {
+                    ProviderState::Generic
+                },
+            )),
             provider: config.provider.clone(),
             provider_generation: AtomicU64::new(0),
             route_while_starting,
@@ -654,13 +660,22 @@ impl Node {
     }
 
     pub fn record_vllm_ready(&self, version: String) {
+        self.record_provider_ready(version, None);
+    }
+
+    pub fn record_provider_ready(&self, version: String, instance_id: Option<String>) {
         let mut runtime = self.provider_runtime.lock();
-        if runtime.state == ProviderState::Incompatible
-            || runtime
-                .version
+        let version_changed = runtime
+            .version
+            .as_ref()
+            .is_some_and(|current| current != &version);
+        let instance_changed = instance_id.as_ref().is_some_and(|incoming| {
+            runtime
+                .instance_id
                 .as_ref()
-                .is_some_and(|current| current != &version)
-        {
+                .is_some_and(|current| current != incoming)
+        });
+        if runtime.state == ProviderState::Incompatible || version_changed || instance_changed {
             self.bump_provider_generation();
             runtime.counters = telemetry::Tracker::default();
         }
@@ -670,6 +685,9 @@ impl Node {
             Ordering::Release,
         );
         runtime.version = Some(version);
+        if instance_id.is_some() {
+            runtime.instance_id = instance_id;
+        }
         runtime.compatibility_error = None;
     }
 
@@ -784,7 +802,7 @@ impl Node {
 
     pub fn scheduling_load(&self) -> usize {
         let local = self.active();
-        if self.provider.kind != ProviderKind::Vllm {
+        if !self.provider.kind.has_telemetry() {
             return local;
         }
         let runtime = self.provider_runtime.lock();
@@ -796,7 +814,7 @@ impl Node {
     }
 
     pub fn fresh_vllm_waiting(&self) -> Option<usize> {
-        if self.provider.kind != ProviderKind::Vllm {
+        if !self.provider.kind.has_telemetry() {
             return None;
         }
         let runtime = self.provider_runtime.lock();
@@ -806,7 +824,7 @@ impl Node {
     }
 
     pub(crate) fn fresh_vllm_pressure(&self) -> Option<VllmPressure> {
-        if self.provider.kind != ProviderKind::Vllm {
+        if !self.provider.kind.has_telemetry() {
             return None;
         }
         let runtime = self.provider_runtime.lock();
@@ -850,7 +868,7 @@ impl Node {
     }
 
     pub(crate) fn vllm_waiting_stale_at(&self) -> Option<Instant> {
-        if self.provider.kind != ProviderKind::Vllm {
+        if !self.provider.kind.has_telemetry() {
             return None;
         }
         let runtime = self.provider_runtime.lock();

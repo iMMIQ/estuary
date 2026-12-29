@@ -25,6 +25,7 @@ import {
   relativeSync,
 } from "./admin-metrics";
 import { useTranslation } from "./i18n";
+import { hasProviderTelemetry } from "./node-config";
 import type { NodeRecord, ScopeMetrics } from "./types";
 import {
   CopyButton,
@@ -44,7 +45,9 @@ function loadRatio(node: NodeRecord): number {
 }
 
 function kvRatio(node: NodeRecord): number {
-  if (node.config.provider.type !== "vllm" || !node.admission.telemetry_fresh) return -1;
+  if (!hasProviderTelemetry(node.config.provider.type) || !node.admission.telemetry_fresh) {
+    return -1;
+  }
   return node.runtime.kv_cache_usage ?? -1;
 }
 
@@ -314,21 +317,32 @@ export function Upstreams({
                     `${node.config.id}:${node.runtime.instance_id ?? ""}`,
                   );
                   const isVllm = node.config.provider.type === "vllm";
+                  const isOrinfer = node.config.provider.type === "orinfer";
+                  const hasTelemetry = hasProviderTelemetry(node.config.provider.type);
                   const telemetry = node.admission.telemetry_fresh;
-                  const running = isVllm
+                  const running = hasTelemetry
                     ? telemetry
                       ? (node.runtime.upstream_running ?? "--")
                       : "--"
                     : node.runtime.active;
-                  const waiting = isVllm
+                  const waiting = hasTelemetry
                     ? telemetry
                       ? (node.runtime.upstream_waiting ?? "--")
                       : "--"
                     : "--";
                   const kvPercent =
-                    isVllm && telemetry && node.runtime.kv_cache_usage != null
+                    hasTelemetry && telemetry && node.runtime.kv_cache_usage != null
                       ? Math.min(100, Math.round(node.runtime.kv_cache_usage * 100))
                       : null;
+                  const providerHeading = isVllm
+                    ? `vLLM ${node.runtime.provider_version ?? t("upstreams.checking")}`
+                    : isOrinfer
+                      ? node.runtime.provider_version
+                        ? node.runtime.provider_version === "orinfer"
+                          ? "Orinfer"
+                          : `Orinfer ${node.runtime.provider_version}`
+                        : `Orinfer ${t("upstreams.checking")}`
+                      : t("upstreams.openaiCompatible");
                   const kvTone =
                     kvPercent === null
                       ? "blue"
@@ -365,13 +379,9 @@ export function Upstreams({
                         <StatusBadge value={node.admission.state} />
                       </td>
                       <td data-label={t("upstreams.provider")}>
-                        <strong>
-                          {isVllm
-                            ? `vLLM ${node.runtime.provider_version ?? t("upstreams.checking")}`
-                            : t("upstreams.openaiCompatible")}
-                        </strong>
+                        <strong>{providerHeading}</strong>
                         <span>
-                          {isVllm
+                          {hasTelemetry
                             ? telemetry
                               ? t("upstreams.telemetryFresh")
                               : t("upstreams.telemetryStale")
@@ -399,7 +409,7 @@ export function Upstreams({
                         />
                       </td>
                       <td data-label={t("upstreams.kvCacheShort")}>
-                        {isVllm ? (
+                        {hasTelemetry ? (
                           <div className="kv-cell">
                             <div className="kv-cell-top">
                               <strong>
@@ -414,28 +424,38 @@ export function Upstreams({
                                 </div>
                               )}
                             </div>
-                            <span
-                              className="kv-cell-sub"
-                              title={t("upstreams.kvDetail", {
-                                hit: formatPercent(
+                            {isVllm ? (
+                              <span
+                                className="kv-cell-sub"
+                                title={t("upstreams.kvDetail", {
+                                  hit: formatPercent(
+                                    telemetry ? node.runtime.prefix_cache_hit_rate : null,
+                                    "--",
+                                  ),
+                                  blocks: formatCompactNumber(node.exact_kv_blocks, locale),
+                                  mode: node.exact_kv_authoritative
+                                    ? t("upstreams.synced")
+                                    : t("upstreams.fallback"),
+                                })}
+                              >
+                                {formatPercent(
                                   telemetry ? node.runtime.prefix_cache_hit_rate : null,
                                   "--",
-                                ),
-                                blocks: formatCompactNumber(node.exact_kv_blocks, locale),
-                                mode: node.exact_kv_authoritative
+                                )}{" "}
+                                ·{" "}
+                                {node.exact_kv_authoritative
                                   ? t("upstreams.synced")
-                                  : t("upstreams.fallback"),
-                              })}
-                            >
-                              {formatPercent(
-                                telemetry ? node.runtime.prefix_cache_hit_rate : null,
-                                "--",
-                              )}{" "}
-                              ·{" "}
-                              {node.exact_kv_authoritative
-                                ? t("upstreams.synced")
-                                : t("upstreams.fallback")}
-                            </span>
+                                  : t("upstreams.fallback")}
+                              </span>
+                            ) : (
+                              <span className="kv-cell-sub">
+                                {formatPercent(
+                                  telemetry ? node.runtime.prefix_cache_hit_rate : null,
+                                  "--",
+                                )}{" "}
+                                {t("upstreams.prefixHit")}
+                              </span>
+                            )}
                           </div>
                         ) : (
                           <strong>--</strong>
