@@ -145,7 +145,7 @@ Configure an OpenAI-compatible provider pointing to `http://127.0.0.1:8080/v1` (
 | Method and path | Query / Body | Behavior |
 | --- | --- | --- |
 | `POST /admin/api/nodes/preflight` | `?clear_api_key=bool&clear_headers=bool`; body: `NodeConfig` | Validates config and probes health/vLLM compatibility without saving. Preserves stored credentials for an existing `id` unless explicitly cleared. |
-| `GET /admin/api/nodes` | Optional `If-None-Match` | Lists stored nodes merged with live runtime, admission, and exact-KV snapshots. Supports weak `ETag: W/"rev-<n>"` (`304 Not Modified`). |
+| `GET /admin/api/nodes` | Optional `If-None-Match` | Lists stored nodes merged with live runtime, admission, and exact-KV snapshots. Supports weak content-derived `ETag: W/"rev-<n>-<hash>"` (`304 Not Modified`) with `Cache-Control: no-cache`. |
 | `POST /admin/api/nodes` | Body: `NodeConfig` | Validates, probes, persists, and adds a new node (`201 Created`). |
 | `GET /admin/api/nodes/{id}` | — | Returns one node's redacted config, credential source metadata, revision, runtime, and admission state. |
 | `PUT /admin/api/nodes/{id}` | Body: `{"revision": n, "config": NodeConfig, "clear_api_key": bool, "clear_headers": bool}` | Revision-checked live update without draining. Probes upstream only if upstream URL, credentials/headers, `health_path`, or `provider` changed. |

@@ -82,3 +82,54 @@ test("node details request node statistics and render both languages", async ({ 
   await page.getByRole("menuitem", { name: "简体中文" }).click();
   await expect(page.getByRole("heading", { name: "网关运行指标 · vllm-a" })).toBeVisible();
 });
+
+test("node page refreshes live runtime stats and recovers when selected node is removed", async ({
+  page,
+}) => {
+  const nodes = await mockControlPlane(page, [record(nodeConfig("vllm-a"))]);
+  await page.goto("/admin/");
+  await page
+    .locator("button:visible")
+    .filter({ hasText: /^Upstreams$/ })
+    .click();
+  const row = page.locator(".upstream-table tbody tr").first();
+  await expect(row).toContainText("0 / 16");
+  await expect(row).toContainText("62%");
+
+  nodes[0].runtime.active = 6;
+  nodes[0].runtime.available = 10;
+  nodes[0].runtime.upstream_running = 5;
+  nodes[0].runtime.upstream_waiting = 2;
+  nodes[0].runtime.kv_cache_usage = 0.84;
+
+  const refreshButton = page.getByRole("button", { name: "Refresh", exact: true });
+  if (await refreshButton.isVisible()) {
+    await refreshButton.click();
+  } else {
+    await page.evaluate(() => {
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+  }
+  await expect(row).toContainText("6 / 16");
+  await expect(row).toContainText("5 / 2");
+  await expect(row).toContainText("84%");
+
+  await row.click();
+  await page.getByRole("tab", { name: "Metrics", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "Gateway observability · vllm-a" })).toBeVisible();
+
+  let lastObservabilityUrl = "";
+  page.on("request", (request) => {
+    if (request.url().includes("/admin/api/observability")) {
+      lastObservabilityUrl = request.url();
+    }
+  });
+
+  nodes.splice(0, 1);
+  await page.evaluate(() => {
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  await expect(page.getByRole("heading", { name: "Upstreams", exact: true })).toBeVisible();
+  await expect(page.getByText("No upstream nodes")).toBeVisible();
+  await expect.poll(() => new URL(lastObservabilityUrl).searchParams.get("scope")).toBe("fleet");
+});

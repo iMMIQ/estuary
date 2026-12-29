@@ -290,6 +290,70 @@ impl Observability {
             }
         }
     }
+    pub(crate) fn sync_node(&self, node: NodeSnapshot, fresh: bool) {
+        let mut state = self.state.lock();
+        let now = self.started.elapsed().as_secs_f64();
+        let at_unix_ms = unix_millis();
+        self.apply_node_snapshot(&mut state, node, fresh, now, at_unix_ms);
+    }
+    pub(crate) fn retire_node(&self, id: &str) {
+        let mut state = self.state.lock();
+        if let Some(series) = state.nodes.get_mut(id) {
+            series.retired = true;
+            series.pressure = Pressure::default();
+            series.engine = EngineTelemetry::default();
+        }
+    }
+    fn apply_node_snapshot(
+        &self,
+        state: &mut State,
+        node: NodeSnapshot,
+        fresh: bool,
+        now: f64,
+        at_unix_ms: u64,
+    ) {
+        if node.id.len() > 1024
+            || (!state.nodes.contains_key(&node.id)
+                && state.nodes.len() >= self.max_scopes_per_kind)
+        {
+            state.limited_events += 1;
+            return;
+        }
+        let is_vllm = node.provider == crate::config::ProviderKind::Vllm;
+        let age = node
+            .provider_telemetry_updated_unix_ms
+            .map(|at| at_unix_ms.saturating_sub(at));
+        let series = state
+            .nodes
+            .entry(node.id)
+            .or_insert_with(|| Series::new(now));
+        if series.instance.is_some_and(|id| id > node.instance_id) {
+            series.retired = false;
+            return;
+        }
+        if series.instance.is_some_and(|id| id < node.instance_id) {
+            *series = Series::new(now);
+        }
+        series.instance = Some(node.instance_id);
+        series.retired = false;
+        series.pressure = Pressure {
+            active: node.active,
+            upstream_active: node.active,
+            capacity: node.max_concurrency,
+            running: fresh.then_some(node.upstream_running).flatten(),
+            waiting: fresh.then_some(node.upstream_waiting).flatten(),
+            kv_usage: fresh.then_some(node.kv_cache_usage).flatten(),
+            fresh_nodes: usize::from(is_vllm && fresh),
+            provider_nodes: usize::from(is_vllm),
+            telemetry_age_ms: age,
+            ..Pressure::default()
+        };
+        series.engine = if fresh {
+            node.engine
+        } else {
+            EngineTelemetry::aggregate(&[], usize::from(is_vllm))
+        };
+    }
     pub(crate) fn sample(&self, nodes: Vec<(NodeSnapshot, bool)>, mut pressure: Pressure) {
         let mut state = self.state.lock();
         let now = self.started.elapsed().as_secs_f64();
@@ -325,43 +389,7 @@ impl Observability {
                     engines.push(node.engine.clone());
                 }
             }
-            if node.id.len() > 1024
-                || (!state.nodes.contains_key(&node.id)
-                    && state.nodes.len() >= self.max_scopes_per_kind)
-            {
-                state.limited_events += 1;
-                continue;
-            }
-            let series = state
-                .nodes
-                .entry(node.id)
-                .or_insert_with(|| Series::new(now));
-            if series.instance.is_some_and(|id| id > node.instance_id) {
-                series.retired = false;
-                continue;
-            }
-            if series.instance.is_some_and(|id| id < node.instance_id) {
-                *series = Series::new(now);
-            }
-            series.instance = Some(node.instance_id);
-            series.retired = false;
-            series.pressure = Pressure {
-                active: node.active,
-                upstream_active: node.active,
-                capacity: node.max_concurrency,
-                running: fresh.then_some(node.upstream_running).flatten(),
-                waiting: fresh.then_some(node.upstream_waiting).flatten(),
-                kv_usage: fresh.then_some(node.kv_cache_usage).flatten(),
-                fresh_nodes: usize::from(is_vllm && fresh),
-                provider_nodes: usize::from(is_vllm),
-                telemetry_age_ms: age,
-                ..Pressure::default()
-            };
-            series.engine = if fresh {
-                node.engine
-            } else {
-                EngineTelemetry::aggregate(&[], usize::from(is_vllm))
-            };
+            self.apply_node_snapshot(&mut state, node, fresh, now, at_unix_ms);
         }
         state.fleet.engine = EngineTelemetry::aggregate(&engines, pressure.provider_nodes);
         state.fleet.pressure = pressure;

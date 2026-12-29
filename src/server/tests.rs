@@ -445,7 +445,8 @@ async fn public_api_key_auth_and_rpm_rate_limiting() {
 
 #[tokio::test]
 async fn admin_nodes_supports_etag_not_modified() {
-    let gateway = Gateway::build(Settings::default()).unwrap();
+    let (gateway, _config) = gateway_with_busy_node(2);
+    let node = gateway.state.scheduler.node("live").unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
@@ -457,20 +458,98 @@ async fn admin_nodes_supports_etag_not_modified() {
 
     let first = client.get(&url).send().await.unwrap();
     assert_eq!(first.status(), StatusCode::OK);
-    let etag = first
+    assert_eq!(
+        first
+            .headers()
+            .get("cache-control")
+            .and_then(|value| value.to_str().ok()),
+        Some("no-cache")
+    );
+    let initial_etag = first
         .headers()
         .get("etag")
         .expect("ETag header present")
         .to_str()
         .unwrap()
         .to_owned();
+    let initial_body: serde_json::Value = first.json().await.unwrap();
+    assert_eq!(initial_body["nodes"][0]["runtime"]["active"], 0);
+    assert_eq!(initial_body["nodes"][0]["runtime"]["available"], 2);
 
+    // Identical live state still returns 304 Not Modified.
     let second = client
         .get(&url)
-        .header("if-none-match", etag)
+        .header("if-none-match", &initial_etag)
         .send()
         .await
         .unwrap();
     assert_eq!(second.status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(
+        second
+            .headers()
+            .get("cache-control")
+            .and_then(|value| value.to_str().ok()),
+        Some("no-cache")
+    );
+
+    // Live runtime stats changing without any DB config revision bump must invalidate ETag.
+    let lease = node
+        .try_acquire(Arc::new(tokio::sync::Notify::new()))
+        .unwrap();
+    let busy = client
+        .get(&url)
+        .header("if-none-match", &initial_etag)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(busy.status(), StatusCode::OK);
+    let busy_etag = busy
+        .headers()
+        .get("etag")
+        .expect("ETag header present")
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(busy_etag, initial_etag);
+    let busy_body: serde_json::Value = busy.json().await.unwrap();
+    assert_eq!(busy_body["nodes"][0]["runtime"]["active"], 1);
+    assert_eq!(busy_body["nodes"][0]["runtime"]["available"], 1);
+
+    let busy_unchanged = client
+        .get(&url)
+        .header("if-none-match", &busy_etag)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(busy_unchanged.status(), StatusCode::NOT_MODIFIED);
+
+    drop(lease);
+    let idle = client
+        .get(&url)
+        .header("if-none-match", &busy_etag)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(idle.status(), StatusCode::OK);
+    let idle_body: serde_json::Value = idle.json().await.unwrap();
+    assert_eq!(idle_body["nodes"][0]["runtime"]["active"], 0);
+    assert_eq!(idle_body["nodes"][0]["runtime"]["available"], 2);
+
+    for path in ["/admin/api/status", "/admin/api/observability"] {
+        let response = client
+            .get(format!("http://{addr}{path}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response
+                .headers()
+                .get("cache-control")
+                .and_then(|value| value.to_str().ok()),
+            Some("no-store"),
+            "{path}"
+        );
+    }
     server.abort();
 }

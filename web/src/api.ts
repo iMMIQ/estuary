@@ -44,7 +44,10 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 
 function readOptions(signal?: AbortSignal): RequestInit {
   const timeout = AbortSignal.timeout(15000);
-  return { signal: signal ? AbortSignal.any([signal, timeout]) : timeout };
+  return {
+    cache: "no-cache",
+    signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+  };
 }
 
 export async function listNodes(signal?: AbortSignal): Promise<NodeRecord[]> {

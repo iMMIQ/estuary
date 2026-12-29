@@ -224,3 +224,56 @@ fn first_burst_uses_the_known_zero_baseline_for_new_scopes() {
     );
     assert!(model.rates.completed.smoothed.unwrap() < model.rates.completed.raw.unwrap() / 10.0);
 }
+
+#[test]
+fn retry_without_reassignment_does_not_double_count_previous_node() {
+    let hub = Observability::new();
+    let failed_retry = hub.begin();
+    failed_retry.model("m");
+    failed_retry.assign("node-a", 1);
+    failed_retry.retry();
+    failed_retry.headers(503, false);
+    let mut delivery = Delivery::new(failed_retry);
+    delivery.complete = true;
+    drop(delivery);
+
+    let after_retry = hub.snapshot("node", "node-a", 300).selected.unwrap();
+    assert_eq!(after_retry.total.started, 1);
+    assert_eq!(after_retry.total.failed, 1);
+    assert_eq!(after_retry.total.completed(), 1);
+    assert_eq!(after_retry.pressure.active, 0);
+
+    // Subsequent in-flight request on node-a must report active == 1 (no negative drift).
+    let inflight = hub.begin();
+    inflight.assign("node-a", 1);
+    let _delivery = Delivery::new(inflight);
+    let during_next = hub.snapshot("node", "node-a", 300).selected.unwrap();
+    assert_eq!(during_next.total.started, 2);
+    assert_eq!(during_next.total.completed(), 1);
+    assert_eq!(during_next.pressure.active, 1);
+}
+
+#[test]
+fn sync_and_retire_node_immediately_update_instance_and_retirement_state() {
+    let hub = Observability::new();
+    let config = crate::config::NodeConfig {
+        id: "node-sync".to_owned(),
+        base_url: "http://127.0.0.1:8000/v1".to_owned(),
+        ..crate::config::NodeConfig::default()
+    };
+    let first = crate::node::Node::from_config(&config).unwrap();
+    hub.sync_node(first.snapshot(), false);
+    let initial = hub.snapshot("node", "node-sync", 300).selected.unwrap();
+    assert_eq!(initial.instance, Some(first.instance_id()));
+    assert!(!initial.retired);
+
+    let second = crate::node::Node::from_config(&config).unwrap();
+    hub.sync_node(second.snapshot(), false);
+    let replaced = hub.snapshot("node", "node-sync", 300).selected.unwrap();
+    assert_eq!(replaced.instance, Some(second.instance_id()));
+    assert!(!replaced.retired);
+
+    hub.retire_node("node-sync");
+    let retired = hub.snapshot("node", "node-sync", 300).selected.unwrap();
+    assert!(retired.retired);
+}

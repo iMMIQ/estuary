@@ -149,6 +149,9 @@ impl Gateway {
         let session_log = crate::session_log::LogSink::new(settings.session_log.clone());
         let telemetry = Observability::with_max_scopes(settings.server.observability_max_scopes);
         telemetry.configure_models(scheduler.models());
+        for node in &nodes {
+            telemetry.sync_node(node.snapshot(), node.fresh_vllm_waiting().is_some());
+        }
         let (control_events, _) = watch::channel(control_revision);
         Ok(Self {
             state: Arc::new(AppState {

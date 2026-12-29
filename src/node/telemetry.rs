@@ -177,7 +177,17 @@ impl Tracker {
             }
         }
         if invalid.iter().any(|invalid| *invalid) {
-            self.history.clear();
+            if invalid.iter().all(|invalid| *invalid) {
+                self.history.clear();
+            } else {
+                for delta in &mut self.history {
+                    for (slot, &kind_invalid) in delta.values.iter_mut().zip(&invalid) {
+                        if kind_invalid {
+                            *slot = None;
+                        }
+                    }
+                }
+            }
         }
         self.previous = current;
         self.snapshot.resets = resets;
@@ -250,5 +260,67 @@ mod tests {
             Duration::from_secs(5),
         );
         assert!(tracker.snapshot.output.raw.is_none());
+    }
+
+    #[test]
+    fn new_series_in_one_counter_kind_preserves_other_kinds_history() {
+        let mut tracker = Tracker::default();
+        let now = Instant::now();
+        let sample =
+            |queries: f64, hits: f64, gen_tokens: f64, stop_reqs: f64, extra_req: Option<f64>| {
+                let mut series = vec![
+                    ProviderCounter {
+                        key: "pq".into(),
+                        kind: CounterKind::PrefixQueries,
+                        value: queries,
+                    },
+                    ProviderCounter {
+                        key: "ph".into(),
+                        kind: CounterKind::PrefixHits,
+                        value: hits,
+                    },
+                    ProviderCounter {
+                        key: "gen".into(),
+                        kind: CounterKind::GenerationTokens,
+                        value: gen_tokens,
+                    },
+                    ProviderCounter {
+                        key: "req:stop".into(),
+                        kind: CounterKind::Requests,
+                        value: stop_reqs,
+                    },
+                ];
+                if let Some(len_reqs) = extra_req {
+                    series.push(ProviderCounter {
+                        key: "req:length".into(),
+                        kind: CounterKind::Requests,
+                        value: len_reqs,
+                    });
+                }
+                series
+            };
+        tracker.update(
+            sample(100.0, 50.0, 100.0, 1.0, None),
+            now,
+            Duration::from_secs(5),
+        );
+        tracker.update(
+            sample(200.0, 130.0, 200.0, 2.0, None),
+            now + Duration::from_secs(1),
+            Duration::from_secs(5),
+        );
+        assert_eq!(tracker.snapshot.cache_hit_ratio, Some(0.8));
+        assert_eq!(tracker.snapshot.output.mean_60s, Some(100.0));
+
+        // A new finished_reason label appears on Requests while other counters continue normally.
+        tracker.update(
+            sample(300.0, 210.0, 300.0, 3.0, Some(1.0)),
+            now + Duration::from_secs(2),
+            Duration::from_secs(5),
+        );
+        assert!(tracker.snapshot.requests.raw.is_none());
+        assert!(tracker.snapshot.requests.mean_60s.is_none());
+        assert_eq!(tracker.snapshot.cache_hit_ratio, Some(0.8));
+        assert_eq!(tracker.snapshot.output.mean_60s, Some(100.0));
     }
 }

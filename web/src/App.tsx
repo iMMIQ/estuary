@@ -126,6 +126,12 @@ export default function App() {
     window.scrollTo(0, 0);
   }, [view, selectedNodeId, editor?.mode]);
 
+  useEffect(() => {
+    if (nodesLoaded && selectedNodeId && !nodes.some((node) => node.config.id === selectedNodeId)) {
+      setSelectedNodeId(null);
+    }
+  }, [nodes, nodesLoaded, selectedNodeId]);
+
   const selectedNode = nodes.find((node) => node.config.id === selectedNodeId) ?? null;
   const metricsPanel = (
     <ObservabilityPanel

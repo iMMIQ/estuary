@@ -11,7 +11,7 @@ use axum::{
     extract::{Path, Query, State},
     http::{
         HeaderMap, HeaderValue, StatusCode,
-        header::{ETAG, IF_NONE_MATCH},
+        header::{CACHE_CONTROL, CONTENT_TYPE, ETAG, IF_NONE_MATCH},
     },
     response::{
         IntoResponse, Response,
@@ -128,10 +128,10 @@ pub(super) async fn ready(State(state): State<Arc<AppState>>) -> Response {
         .into_response()
 }
 
-pub(super) async fn process_status(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
+pub(super) async fn process_status(State(state): State<Arc<AppState>>) -> Response {
     let (requests, bytes) = state.scheduler.queue_snapshot();
     let response_buffer = state.response_buffer.snapshot();
-    Json(json!({
+    no_store_json(json!({
         "process": state.process.snapshot(),
         "runtime_ready": state.scheduler.ready(),
         "queue": {
@@ -179,6 +179,37 @@ pub(super) async fn metrics(State(state): State<Arc<AppState>>) -> Response {
     }
 }
 
+fn no_store_json(value: impl Serialize) -> Response {
+    let mut response = Json(value).into_response();
+    response
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+fn strip_weak_etag_prefix(tag: &str) -> &str {
+    let trimmed = tag.trim();
+    trimmed.strip_prefix("W/").unwrap_or(trimmed)
+}
+
+fn if_none_match_matches(headers: &HeaderMap, etag: &str) -> bool {
+    let target = strip_weak_etag_prefix(etag);
+    headers
+        .get_all(IF_NONE_MATCH)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .map(str::trim)
+        .any(|candidate| candidate == "*" || strip_weak_etag_prefix(candidate) == target)
+}
+
+fn apply_node_list_cache_headers(headers: &mut HeaderMap, etag: &str) {
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    if let Ok(value) = HeaderValue::from_str(etag) {
+        headers.insert(ETAG, value);
+    }
+}
+
 pub(super) async fn admin_nodes(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -188,24 +219,12 @@ pub(super) async fn admin_nodes(
         .revision_async()
         .await
         .unwrap_or_else(|_| state.control_revision.load(AtomicOrdering::Acquire));
-    let etag = format!("W/\"rev-{revision}\"");
-    if headers
-        .get(IF_NONE_MATCH)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|candidate| candidate.trim() == etag)
-    {
-        let mut response = StatusCode::NOT_MODIFIED.into_response();
-        if let Ok(value) = HeaderValue::from_str(&etag) {
-            response.headers_mut().insert(ETAG, value);
-        }
-        return Ok(response);
-    }
     let nodes = state
         .store
         .list_async()
         .await
         .map_err(|error| AdminError::internal("could not load node configurations", &error))?;
-    let mut response = Json(json!({
+    let payload = json!({
         "nodes": nodes
             .into_iter()
             .filter_map(|stored| {
@@ -213,11 +232,22 @@ pub(super) async fn admin_nodes(
                 Some(admin_node_payload(&state, &stored, &node))
             })
             .collect::<Vec<_>>()
-    }))
-    .into_response();
-    if let Ok(value) = HeaderValue::from_str(&etag) {
-        response.headers_mut().insert(ETAG, value);
+    });
+    let body = serde_json::to_vec(&payload)
+        .map_err(|error| AdminError::internal("could not encode node snapshots", &error))?;
+    let digest = blake3::hash(&body);
+    let etag = format!("W/\"rev-{revision}-{}\"", &digest.to_hex()[..16]);
+    if if_none_match_matches(&headers, &etag) {
+        let mut response = StatusCode::NOT_MODIFIED.into_response();
+        apply_node_list_cache_headers(response.headers_mut(), &etag);
+        return Ok(response);
     }
+    let mut response = (
+        [(CONTENT_TYPE, HeaderValue::from_static("application/json"))],
+        body,
+    )
+        .into_response();
+    apply_node_list_cache_headers(response.headers_mut(), &etag);
     Ok(response)
 }
 
@@ -257,7 +287,7 @@ pub(super) struct ObservabilityQuery {
 pub(super) async fn observability(
     State(state): State<Arc<AppState>>,
     Query(query): Query<ObservabilityQuery>,
-) -> AdminResult<Json<crate::observability::Snapshot>> {
+) -> AdminResult {
     let seconds = query.window.unwrap_or(300);
     let scope = if query.scope.is_empty() {
         "fleet"
@@ -274,7 +304,9 @@ pub(super) async fn observability(
             "Use scope fleet/node/model and window 60/300/900 seconds",
         ));
     }
-    Ok(Json(state.telemetry.snapshot(scope, &query.id, seconds)))
+    Ok(no_store_json(
+        state.telemetry.snapshot(scope, &query.id, seconds),
+    ))
 }
 
 #[derive(Debug, Serialize)]
@@ -337,7 +369,7 @@ pub(super) fn admin_admission_snapshot(
     }
 }
 
-pub(super) async fn admin_status(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
+pub(super) async fn admin_status(State(state): State<Arc<AppState>>) -> Response {
     let nodes = state.scheduler.nodes();
     let mut routable_nodes = 0;
     let mut accepting_nodes = 0;
@@ -361,7 +393,7 @@ pub(super) async fn admin_status(State(state): State<Arc<AppState>>) -> Json<ser
     let (top_ips, ip_limits) = state.connections.snapshot();
     let ready = state.process.accepting_traffic() && routable_nodes > 0;
 
-    Json(json!({
+    no_store_json(json!({
         "status": if ready { "ready" } else { "not_ready" },
         "live": true,
         "ready": ready,
@@ -478,9 +510,9 @@ async fn load_stored_and_runtime(
 pub(super) async fn admin_node(
     State(state): State<Arc<AppState>>,
     Path(node_id): Path<String>,
-) -> AdminResult<Json<serde_json::Value>> {
+) -> AdminResult {
     let (stored, node) = load_stored_and_runtime(&state, &node_id).await?;
-    Ok(Json(admin_node_payload(&state, &stored, &node)))
+    Ok(no_store_json(admin_node_payload(&state, &stored, &node)))
 }
 
 pub(super) fn admin_node_payload(
@@ -622,6 +654,9 @@ pub(super) async fn create_node(
         ));
     }
     state
+        .telemetry
+        .sync_node(node.snapshot(), node.fresh_vllm_waiting().is_some());
+    state
         .runtime_revisions
         .write()
         .insert(config.id.clone(), stored.revision);
@@ -695,6 +730,10 @@ pub(super) async fn update_node(
         .scheduler
         .replace_node(&replacement)
         .map_err(|error| AdminError::internal("could not replace runtime node", &error))?;
+    state.telemetry.sync_node(
+        replacement.snapshot(),
+        replacement.fresh_vllm_waiting().is_some(),
+    );
     state
         .runtime_revisions
         .write()
@@ -754,6 +793,7 @@ pub(super) async fn delete_node(
         }
     }
     state.scheduler.remove_node(&node_id);
+    state.telemetry.retire_node(&node_id);
     state.metrics.remove_node(&node_id);
     state.runtime_revisions.write().remove(&node_id);
     publish_control_revision(&state).await;

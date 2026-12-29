@@ -88,15 +88,23 @@ pub(super) async fn reconcile_control_plane(state: &Arc<AppState>) -> Result<()>
                 continue;
             }
         };
-        if previous.is_some() {
-            if let Err(error) = state.scheduler.replace_node(&replacement) {
-                failures.push(format!("{}: {error}", stored.config.id));
-                continue;
+        let live = if previous.is_some() {
+            match state.scheduler.replace_node(&replacement) {
+                Ok(node) => node,
+                Err(error) => {
+                    failures.push(format!("{}: {error}", stored.config.id));
+                    continue;
+                }
             }
         } else if let Err(error) = state.scheduler.add_node(Arc::clone(&replacement)) {
             failures.push(format!("{}: {error}", stored.config.id));
             continue;
-        }
+        } else {
+            replacement
+        };
+        state
+            .telemetry
+            .sync_node(live.snapshot(), live.fresh_vllm_waiting().is_some());
         state
             .runtime_revisions
             .write()
@@ -118,6 +126,7 @@ pub(super) async fn reconcile_control_plane(state: &Arc<AppState>) -> Result<()>
             continue;
         }
         state.scheduler.remove_node(node.id());
+        state.telemetry.retire_node(node.id());
         state.metrics.remove_node(node.id());
         state.runtime_revisions.write().remove(node.id());
     }

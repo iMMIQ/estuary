@@ -112,6 +112,7 @@ impl Observation {
     pub(crate) fn retry(&self) {
         let mut pending = self.pending.lock();
         pending.retried = true;
+        let failed_node = pending.node.take();
         self.hub.record(
             pending.model.as_deref(),
             None,
@@ -124,8 +125,7 @@ impl Observation {
         );
         self.hub.record(
             None,
-            pending
-                .node
+            failed_node
                 .as_ref()
                 .map(|(id, instance)| (id.as_str(), *instance)),
             false,
