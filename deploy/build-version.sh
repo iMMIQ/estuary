@@ -8,6 +8,9 @@ if [ -n "${ESTUARY_BUILD_VERSION:-}" ]; then
 else
     base_version=$(sed -n '/^\[package\]/,/^\[/s/^version = "\([^"]*\)"/\1/p' "${root}/Cargo.toml")
     if [ -z "${base_version}" ]; then
+        base_version=$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\([^"]*\)"/\1/p' "${root}/Cargo.toml")
+    fi
+    if [ -z "${base_version}" ]; then
         echo 'cannot read package version from Cargo.toml' >&2
         exit 1
     fi

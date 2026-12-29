@@ -25,6 +25,9 @@ jobs:
           set -euo pipefail
           tag_version="${GITHUB_REF_NAME#v}"
           cargo_version="$(sed -n '/^\[package\]/,/^\[/s/^version = "\([^"]*\)"/\1/p' Cargo.toml)"
+          if [[ -z "$cargo_version" ]]; then
+            cargo_version="$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\([^"]*\)"/\1/p' Cargo.toml)"
+          fi
           web_version="$(jq -r .version web/package.json)"
 
           if [[ "$tag_version" != "$cargo_version" ]]; then
@@ -68,7 +71,7 @@ jobs:
           path: web/dist
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: "1.100.1"
+          toolchain: "1.101.0"
       - name: Resolve Rust toolchain
         id: rust
         shell: bash
@@ -85,7 +88,7 @@ jobs:
         if: steps.rust-std-cache.outputs.cache-hit != 'true'
         run: rustup target add ${{ matrix.target }}
       - uses: mlugg/setup-zig@v2.2.1
-      - uses: taiki-e/install-action@v2.90.1
+      - uses: taiki-e/install-action@v2.91.12
         with:
           tool: cargo-zigbuild@0.25.1
       - uses: Swatinem/rust-cache@v2.9.3
@@ -123,7 +126,7 @@ jobs:
           path: release
           merge-multiple: true
       - name: Publish release
-        uses: softprops/action-gh-release@v3.0.3
+        uses: softprops/action-gh-release@v3.1.1
         with:
           generate_release_notes: true
           files: |

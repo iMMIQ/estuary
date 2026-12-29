@@ -1,6 +1,6 @@
 ARG NODE_IMAGE=node:26.15.1-alpine3.25
 ARG BUN_IMAGE=oven/bun:1.5.0-alpine
-ARG RUST_IMAGE=rust:1.100.1-alpine3.25
+ARG RUST_IMAGE=rust:1.101.0-alpine3.25
 ARG ALPINE_IMAGE=alpine:3.25
 
 FROM ${BUN_IMAGE} AS bun-runtime

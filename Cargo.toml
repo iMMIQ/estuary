@@ -14,6 +14,24 @@ exclude = [
 ]
 resolver = "3"
 
+[workspace.package]
+version = "0.5.0"
+edition = "2024"
+rust-version = "1.101.0"
+license = "Apache-2.0"
+repository = "https://github.com/iMMIQ/estuary"
+
+[workspace.dependencies]
+anyhow = "1.0.105"
+blake3 = "1.8.9"
+clap = { version = "4.6.10", features = ["derive"] }
+lru = "0.19.3"
+# rusqlite_migration 2.9 requires rusqlite 0.43 (the SQLite links must match).
+rusqlite = { version = "0.43.0", default-features = false, features = ["modern_sqlite"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+tokio = "1.55.1"
+
 [workspace.lints.rust]
 unsafe_code = "forbid"
 dead_code = "deny"
@@ -29,47 +47,46 @@ must_use_candidate = "allow"
 
 [package]
 name = "estuary"
-version = "0.5.0"
-edition = "2024"
-rust-version = "1.100.1"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
 description = "A prefix-aware, load-sensitive gateway for OpenAI-compatible LLM APIs"
-license = "Apache-2.0"
-repository = "https://github.com/iMMIQ/estuary"
+license.workspace = true
+repository.workspace = true
 readme = "README.md"
 keywords = ["llm", "openai", "gateway", "load-balancing", "prefix-cache"]
 categories = ["network-programming", "web-programming::http-server"]
 
 [dependencies]
-anyhow = "1.0.105"
+anyhow.workspace = true
 async-stream = "0.3.6"
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "query", "tokio"] }
 base64 = "0.23.1"
-blake3 = "1.8.9"
+blake3.workspace = true
 bytes = "1.12.2"
-clap = { version = "4.6.10", features = ["derive", "env"] }
+clap = { workspace = true, features = ["env"] }
 deepseek-recipe = { path = "vendor/deepseek-recipe/deepseek-recipe" }
 deepseek-recipe-core = { path = "vendor/deepseek-recipe/deepseek-recipe-core" }
 estuary-assets = { path = "crates/estuary-assets" }
 estuary-contract = { path = "crates/estuary-contract" }
 estuary-version = { path = "crates/estuary-version" }
-flate2 = "1.1.11"
+flate2 = "1.2.0"
 futures-util = "0.3.34"
 http = "1.6.0"
 http-body = "1.1.0"
-lru = "0.19.2"
-parking_lot = "0.12.5"
+lru.workspace = true
+parking_lot = "0.13.0"
 prometheus-client = "0.26.0"
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls-no-provider", "stream"] }
 rmpv = "1.3.1"
-# rusqlite_migration 2.9 requires rusqlite 0.43 (the SQLite links must match).
-rusqlite = { version = "0.43.0", default-features = false, features = ["modern_sqlite", "hooks", "fallible_uint"] }
+rusqlite = { workspace = true, features = ["hooks", "fallible_uint"] }
 rusqlite_migration = "2.9.0"
 rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
-serde = { version = "1.0.230", features = ["derive"] }
-serde_json = { version = "1.0.157", features = ["raw_value"] }
+serde.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 subtle = "2.6.1"
-thiserror = "2.0.21"
-tokio = { version = "1.55.0", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+thiserror = "2.0.27"
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-util = "0.7.20"
 tracing = { version = "0.1.45", default-features = false, features = ["std", "log"] }
 tracing-subscriber = { version = "0.3.24", features = ["env-filter", "json"] }

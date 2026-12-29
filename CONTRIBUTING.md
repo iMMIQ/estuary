@@ -153,7 +153,7 @@ Run before/after comparisons on the same idle host, Rust toolchain, and release 
 
 Before tagging `vX.Y.Z`, update all three version locations in one commit:
 
-1. `[package] version` in [Cargo.toml](Cargo.toml)
+1. `[workspace.package] version` in [Cargo.toml](Cargo.toml)
 2. The `estuary` entry in `Cargo.lock`
 3. `"version"` in [web/package.json](web/package.json)
 

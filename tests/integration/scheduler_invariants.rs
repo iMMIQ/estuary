@@ -2,6 +2,7 @@ use crate::common;
 
 use std::{
     collections::{HashMap, HashSet},
+    pin::pin,
     sync::Arc,
     task::Poll,
     time::Duration,
@@ -204,7 +205,7 @@ async fn queue_waits_until_capacity_is_released() {
         .await
         .expect("initial selection");
 
-    let mut waiter = Box::pin(scheduler.acquire(
+    let mut waiter = pin!(scheduler.acquire(
         Some("model"),
         prefix::PrefixInput::default(),
         &excluded,
@@ -239,14 +240,14 @@ async fn multiple_node_waiters_remain_ordered_instead_of_rejecting() {
         .await
         .expect("initial selection");
 
-    let mut first_waiter = Box::pin(scheduler.acquire(
+    let mut first_waiter = pin!(scheduler.acquire(
         Some("model"),
         prefix::PrefixInput::default(),
         &excluded,
         128,
     ));
     assert!(matches!(poll!(first_waiter.as_mut()), Poll::Pending));
-    let mut second_waiter = Box::pin(scheduler.acquire(
+    let mut second_waiter = pin!(scheduler.acquire(
         Some("model"),
         prefix::PrefixInput::default(),
         &excluded,
@@ -350,7 +351,7 @@ async fn queued_waiter_cannot_be_bypassed_by_new_fast_path() {
         .await
         .expect("initial selection");
 
-    let mut oldest = Box::pin(scheduler.acquire(
+    let mut oldest = pin!(scheduler.acquire(
         Some("model"),
         prefix::PrefixInput::default(),
         &excluded,
@@ -359,7 +360,7 @@ async fn queued_waiter_cannot_be_bypassed_by_new_fast_path() {
     assert!(matches!(poll!(oldest.as_mut()), Poll::Pending));
     drop(held);
 
-    let mut newcomer = Box::pin(scheduler.acquire(
+    let mut newcomer = pin!(scheduler.acquire(
         Some("model"),
         prefix::PrefixInput::default(),
         &excluded,
@@ -403,7 +404,7 @@ async fn cancelling_assigned_waiter_hands_permit_to_next_waiter() {
         &excluded,
         128,
     ));
-    let mut younger = Box::pin(scheduler.acquire(
+    let mut younger = pin!(scheduler.acquire(
         Some("model"),
         prefix::PrefixInput::default(),
         &excluded,
@@ -475,13 +476,13 @@ async fn state_notification_does_not_reorder_node_waiters() {
         )
         .await
         .expect("initial selection");
-    let mut oldest = Box::pin(scheduler.acquire(
+    let mut oldest = pin!(scheduler.acquire(
         Some("model"),
         prefix::PrefixInput::default(),
         &excluded,
         128,
     ));
-    let mut younger = Box::pin(scheduler.acquire(
+    let mut younger = pin!(scheduler.acquire(
         Some("model"),
         prefix::PrefixInput::default(),
         &excluded,
@@ -526,7 +527,7 @@ async fn recovered_node_is_added_without_losing_existing_fifo_position() {
         .await
         .expect("initial selection");
     assert_eq!(held.node.id(), "saturated");
-    let mut queued = Box::pin(scheduler.acquire(
+    let mut queued = pin!(scheduler.acquire(
         Some("model"),
         prefix::PrefixInput::default(),
         &excluded,
@@ -578,7 +579,7 @@ async fn vllm_waiting_watermark_queues_until_fresh_telemetry_recovers() {
     node.record_vllm_telemetry(1, 2, None);
     let scheduler = Scheduler::new(vec![Arc::clone(&node)], RoutingConfig::default());
     let excluded = HashSet::new();
-    let mut waiting = Box::pin(scheduler.acquire(
+    let mut waiting = pin!(scheduler.acquire(
         Some("model"),
         prefix::PrefixInput::default(),
         &excluded,
@@ -895,7 +896,7 @@ async fn circuit_open_expiry_and_half_open_recovery_wake_queued_waiters() {
 
     // Waiter queues on `busy` while `recovering` is open, then wakes when open_ms elapses.
     let excluded = HashSet::new();
-    let mut first_waiter = Box::pin(scheduler.acquire(
+    let mut first_waiter = pin!(scheduler.acquire(
         Some("model"),
         prefix::PrefixInput::default(),
         &excluded,
@@ -911,7 +912,7 @@ async fn circuit_open_expiry_and_half_open_recovery_wake_queued_waiters() {
     assert_eq!(recovering.circuit_state(), CircuitState::HalfOpen);
 
     // While the single half-open slot is occupied, a second waiter queues on `busy`.
-    let mut second_waiter = Box::pin(scheduler.acquire(
+    let mut second_waiter = pin!(scheduler.acquire(
         Some("model"),
         prefix::PrefixInput::default(),
         &excluded,
@@ -929,7 +930,7 @@ async fn circuit_open_expiry_and_half_open_recovery_wake_queued_waiters() {
     assert_eq!(second_probe.node.id(), "recovering");
 
     // While probe 2 is in flight, waiter 3 queues; closing the circuit wakes waiter 3 immediately.
-    let mut third_waiter = Box::pin(scheduler.acquire(
+    let mut third_waiter = pin!(scheduler.acquire(
         Some("model"),
         prefix::PrefixInput::default(),
         &excluded,
@@ -971,7 +972,7 @@ async fn vllm_waiting_watermark_wakes_waiter_when_telemetry_becomes_stale() {
 
     let scheduler = Scheduler::new(vec![Arc::clone(&node)], RoutingConfig::default());
     let excluded = HashSet::new();
-    let mut waiting = Box::pin(scheduler.acquire(
+    let mut waiting = pin!(scheduler.acquire(
         Some("model"),
         prefix::PrefixInput::default(),
         &excluded,

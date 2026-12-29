@@ -20,22 +20,22 @@
     "contract:check": "bun scripts/config-contract.ts --check"
   },
   "dependencies": {
-    "@mantine/core": "^9.9.1",
-    "@mantine/hooks": "^9.9.1",
-    "lucide-react": "^1.95.0",
+    "@mantine/core": "^9.9.2",
+    "@mantine/hooks": "^9.9.2",
+    "lucide-react": "^1.96.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
   },
   "devDependencies": {
-    "@biomejs/biome": "2.6.11",
+    "@biomejs/biome": "2.6.12",
     "@playwright/test": "1.66.1",
     "@types/bun": "^1.5.0",
     "@types/react": "^19.3.4",
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^6.4.0",
-    "knip": "6.57.0",
+    "knip": "6.59.0",
     "typescript": "7.1.2",
-    "vite": "^8.4.5"
+    "vite": "^8.4.6"
   },
   "engines": {
     "node": "26.15.1"

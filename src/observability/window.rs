@@ -88,7 +88,7 @@ impl Histogram {
             samples: self.count,
             p50: self.quantile(0.5),
             p95: self.quantile(0.95),
-            mean: (self.count > 0).then(|| self.sum / self.count as f64),
+            mean: (self.count > 0).then_some(self.sum / self.count as f64),
             overflow: self.bins[BINS - 1],
         }
     }

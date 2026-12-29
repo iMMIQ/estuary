@@ -2008,7 +2008,7 @@ mod tests {
 
         let empty_excluded = HashSet::new();
         let mut cold_oldest =
-            Box::pin(scheduler.acquire(Some("model"), make_cold(), &empty_excluded, 4_096));
+            std::pin::pin!(scheduler.acquire(Some("model"), make_cold(), &empty_excluded, 4_096));
         assert!(cold_oldest.as_mut().now_or_never().is_none());
 
         // Queue `QUEUE_MAX_SKIPS + 1` warm waiters behind `cold_oldest`.
