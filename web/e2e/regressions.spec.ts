@@ -16,19 +16,53 @@ test("sidebar preserves dirty editor when discard is declined", async ({ page })
   test.skip(test.info().project.name === "mobile", "desktop sidebar navigation");
   await mockControlPlane(page, [record(nodeConfig())]);
   await openEdit(page);
-  let dialogs = 0;
-  page.on("dialog", async (dialog) => {
-    dialogs++;
-    await dialog.dismiss();
-  });
   await page.getByLabel("Base URL").fill("http://new-config.internal:8000/v1");
   await page
     .locator(".desktop-sidebar button")
     .filter({ hasText: /^Overview$/ })
     .click();
+  await expect(page.getByRole("dialog", { name: "Discard unsaved changes?" })).toBeVisible();
+  await page.getByRole("button", { name: "Keep editing", exact: true }).click();
   await expect(page.getByRole("heading", { name: "Edit vllm-a", exact: true })).toBeVisible();
   await expect(page.getByLabel("Base URL")).toHaveValue("http://new-config.internal:8000/v1");
-  expect(dialogs).toBe(1);
+});
+
+test("supports URL routing, theme switching, command palette, and upstream sorting", async ({
+  page,
+}) => {
+  const slow = record(nodeConfig("node-slow"));
+  slow.runtime.active = 12;
+  slow.runtime.max_concurrency = 16;
+  const fast = record(nodeConfig("node-fast"));
+  fast.runtime.active = 2;
+  fast.runtime.max_concurrency = 16;
+  await mockControlPlane(page, [slow, fast]);
+
+  // Direct URL deep-link to a node's metrics tab
+  await page.goto("/admin/upstreams/node-slow?tab=metrics");
+  await expect(page.getByRole("heading", { name: "node-slow", exact: true })).toBeVisible();
+  await expect(
+    page.getByRole("heading", { name: "Gateway observability · node-slow" }),
+  ).toBeVisible();
+
+  // Command palette jump to Upstreams
+  await page.getByRole("button", { name: "Quick jump…", exact: true }).first().click();
+  await page.getByLabel("Search nodes, pages, or actions…").fill("Upstreams");
+  await page.keyboard.press("Enter");
+  await expect(page).toHaveURL(/\/admin\/upstreams$/);
+
+  // Sorting on desktop by Local load
+  if (test.info().project.name === "desktop") {
+    const firstRow = page.locator(".upstream-table tbody tr").first();
+    await expect(firstRow).toContainText("node-fast");
+    await page.getByRole("button", { name: "Active / Limit", exact: true }).click();
+    await expect(firstRow).toContainText("node-slow");
+  }
+
+  // Theme switch to Light persists in DOM attribute
+  await page.getByRole("button", { name: "Theme", exact: true }).first().click();
+  await page.getByRole("menuitem", { name: "Light", exact: true }).click();
+  await expect(page.locator("html")).toHaveAttribute("data-mantine-color-scheme", "light");
 });
 
 test("preflight result is discarded after changing configuration", async ({ page }) => {

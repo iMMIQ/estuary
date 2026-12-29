@@ -19,17 +19,33 @@ export function MetricBox({
   label,
   value,
   accent,
+  onClick,
+  title,
 }: {
   label: string;
   value: string | number | null;
-  accent?: "green" | "amber" | "red";
+  accent?: "green" | "amber" | "red" | "muted";
+  onClick?: () => void;
+  title?: string;
 }) {
-  return (
-    <div className="metric-box">
+  const numericValue = typeof value === "number" ? value : null;
+  const resolvedAccent =
+    (accent === "amber" || accent === "red") && numericValue === 0 ? "muted" : accent;
+  const content = (
+    <>
       <span>{label}</span>
-      <strong className={accent ? `metric-${accent}` : ""}>{value ?? "--"}</strong>
-    </div>
+      <strong className={resolvedAccent ? `metric-${resolvedAccent}` : ""}>{value ?? "--"}</strong>
+    </>
   );
+
+  if (onClick) {
+    return (
+      <button type="button" className="metric-box interactive" onClick={onClick} title={title}>
+        {content}
+      </button>
+    );
+  }
+  return <div className="metric-box">{content}</div>;
 }
 
 export function formatRate(value: number | null | undefined, locale: string): string {
@@ -58,6 +74,12 @@ function ratioPercent(value: number | null, total: number | null): number {
   return total !== null && value !== null && total > 0 ? Math.min(100, (value / total) * 100) : 0;
 }
 
+function pressureTone(percent: number, fallback: "blue" | "green" | "amber"): string {
+  if (percent >= 92) return "red";
+  if (percent >= 78 && fallback === "blue") return "amber";
+  return fallback;
+}
+
 export function UsageRow({
   label,
   value,
@@ -65,6 +87,7 @@ export function UsageRow({
   display,
   totalDisplay,
   tone = "blue",
+  warnOnHigh = true,
 }: {
   label: string;
   value: number | null;
@@ -72,9 +95,11 @@ export function UsageRow({
   display?: string;
   totalDisplay?: string;
   tone?: "blue" | "green" | "amber";
+  warnOnHigh?: boolean;
 }) {
   const { locale } = useTranslation();
   const percent = ratioPercent(value, total);
+  const barTone = warnOnHigh ? pressureTone(percent, tone) : tone;
   return (
     <div className="usage-row">
       <div>
@@ -85,7 +110,7 @@ export function UsageRow({
         </strong>
       </div>
       <div className="usage-track">
-        <i className={tone} style={{ width: `${percent}%` }} />
+        <i className={barTone} style={{ width: `${percent}%` }} />
       </div>
       <em>{value === null || total === null ? "--" : `${Math.round(percent)}%`}</em>
     </div>
@@ -103,13 +128,14 @@ export function ProgressValue({
 }) {
   const { locale } = useTranslation();
   const percent = ratioPercent(value, total);
+  const barTone = percent >= 95 ? "red" : percent >= 80 ? "amber" : tone;
   return (
     <div className="progress-value">
       <span>
         <strong>{value.toLocaleString(locale)}</strong> / {total.toLocaleString(locale)}
       </span>
       <div className="usage-track">
-        <i className={tone} style={{ width: `${percent}%` }} />
+        <i className={barTone} style={{ width: `${percent}%` }} />
       </div>
       <small>{Math.round(percent)}%</small>
     </div>

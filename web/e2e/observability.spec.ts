@@ -16,8 +16,7 @@ test("shows smoothed rates, histories and model/window filters without layout ov
     fullPage: true,
   });
   await expect(panel.locator(".metric-line").first()).toHaveAttribute("d", /^M/);
-  await page.getByRole("combobox", { name: "Statistics window", exact: true }).click();
-  await page.getByRole("option", { name: "Last 1 minute", exact: true }).click();
+  await panel.getByText("1m", { exact: true }).click();
   await panel.locator("summary").filter({ hasText: "Data quality & definitions" }).click();
   await expect(panel.getByText("Observed 60 s in this window")).toBeVisible();
   await panel.locator("summary").filter({ hasText: "Data quality & definitions" }).click();
@@ -31,9 +30,11 @@ test("shows smoothed rates, histories and model/window filters without layout ov
   await expect(
     panel.getByRole("heading", { name: "Gateway observability · gateway-chat" }),
   ).toBeVisible();
-  const input = panel.getByRole("slider").first();
-  await input.fill("50");
+  const chartSlider = panel.getByRole("slider").first();
+  await chartSlider.focus();
+  await chartSlider.press("ArrowLeft");
   await expect(panel.locator(".metric-guide").first()).toHaveAttribute("y2", "132");
+  await expect(panel.locator(".metric-tooltip").first()).toBeVisible();
   await expect
     .poll(() => page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth))
     .toBe(true);

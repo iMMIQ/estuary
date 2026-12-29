@@ -9,15 +9,16 @@ import {
   Layers3,
   PauseCircle,
   Play,
-  Server,
   Trash2,
 } from "lucide-react";
 import type { ReactNode } from "react";
 import { useTranslation } from "./i18n";
 import { metricNumber } from "./metric-series";
 import { effectiveCapability, effectiveModelMappings } from "./node-config";
+import type { DetailTab } from "./router";
 import type { NodeRecord } from "./types";
 import {
+  CopyButton,
   DataRow,
   formatMs,
   formatPercent,
@@ -61,6 +62,8 @@ function RuntimeCard({ title, children }: { title: string; children: ReactNode }
 export function NodeDetails({
   observabilityPanel,
   node,
+  tab,
+  onTabChange,
   busy,
   onClose,
   onEdit,
@@ -69,6 +72,8 @@ export function NodeDetails({
 }: {
   observabilityPanel: ReactNode;
   node: NodeRecord;
+  tab: DetailTab;
+  onTabChange: (tab: DetailTab) => void;
   busy: boolean;
   onClose: () => void;
   onEdit: () => void;
@@ -90,6 +95,19 @@ export function NodeDetails({
   const hasError = Boolean(
     runtime.provider_last_error || runtime.last_error || runtime.error_ewma > 0.05,
   );
+  const providerLabel = isVllm
+    ? runtime.provider_version
+      ? `vLLM ${runtime.provider_version}`
+      : "vLLM"
+    : t("upstreams.openaiCompatible");
+  const loadPct =
+    runtime.max_concurrency > 0
+      ? Math.min(100, Math.round((runtime.active / runtime.max_concurrency) * 100))
+      : 0;
+  const kvPct =
+    isVllm && telemetry && runtime.kv_cache_usage != null
+      ? Math.min(100, Math.round(runtime.kv_cache_usage * 100))
+      : null;
 
   return (
     <div className="detail-page page-frame">
@@ -100,6 +118,7 @@ export function NodeDetails({
       <header className="detail-header">
         <div className="detail-title">
           <h1>{node.config.id}</h1>
+          <CopyButton value={node.config.id} />
           <StatusBadge
             value={node.admission.state}
             label={
@@ -107,28 +126,33 @@ export function NodeDetails({
             }
           />
           <div className="detail-meta">
-            <span>
-              {t("details.baseUrl")}
-              <strong>{node.config.base_url}</strong>
-            </span>
-            <span>
-              {t("details.provider")}
-              <strong>{isVllm ? "vLLM 0.25+" : t("upstreams.openaiCompatible")}</strong>
-            </span>
-            <span>
-              {t("details.revision")}
-              <strong>{node.revision}</strong>
-            </span>
-            <span>
-              {t("details.updated")}
-              <strong>{formatTimestamp(node.updated_at_unix_ms, locale, t("common.never"))}</strong>
-            </span>
+            <div className="detail-meta-item">
+              <span>{t("details.baseUrl")}</span>
+              <span className="detail-meta-value mono">
+                {node.config.base_url}
+                <CopyButton value={node.config.base_url} label={t("upstreams.copyUrl")} />
+              </span>
+            </div>
+            <div className="detail-meta-item">
+              <span>{t("details.provider")}</span>
+              <span className="detail-meta-value">{providerLabel}</span>
+            </div>
+            <div className="detail-meta-item">
+              <span>{t("details.revision")}</span>
+              <span className="detail-meta-value mono">#{node.revision}</span>
+            </div>
+            <div className="detail-meta-item">
+              <span>{t("details.updated")}</span>
+              <span className="detail-meta-value">
+                {formatTimestamp(node.updated_at_unix_ms, locale, t("common.never"))}
+              </span>
+            </div>
           </div>
         </div>
         <div className="detail-actions">
           <Button
             variant="default"
-            size="xs"
+            size="compact-sm"
             leftSection={<Edit3 size={14} />}
             disabled={busy}
             onClick={onEdit}
@@ -137,7 +161,7 @@ export function NodeDetails({
           </Button>
           <Button
             variant="default"
-            size="xs"
+            size="compact-sm"
             leftSection={
               runtime.lifecycle === "serving" ? <PauseCircle size={14} /> : <Play size={14} />
             }
@@ -149,7 +173,7 @@ export function NodeDetails({
           <Button
             color="red"
             variant="light"
-            size="xs"
+            size="compact-sm"
             leftSection={<Trash2 size={14} />}
             disabled={busy}
             onClick={onDelete}
@@ -171,7 +195,56 @@ export function NodeDetails({
         </div>
       )}
 
-      <Tabs defaultValue="overview" className="node-tabs">
+      <div className="detail-live-strip">
+        <div className="detail-live-card">
+          <span>{t("upstreams.localLoad")}</span>
+          <strong>
+            {runtime.active} / {runtime.max_concurrency}
+          </strong>
+          <div className="usage-track">
+            <i
+              className={loadPct >= 95 ? "red" : loadPct >= 80 ? "amber" : "green"}
+              style={{ width: `${loadPct}%` }}
+            />
+          </div>
+        </div>
+        <div className="detail-live-card">
+          <span>{t("details.upstreamDemand")}</span>
+          <strong>
+            {running} / {waiting}
+          </strong>
+        </div>
+        <div className="detail-live-card">
+          <span>{t("details.kvUsage")}</span>
+          <strong>
+            {isVllm
+              ? formatPercent(telemetry ? runtime.kv_cache_usage : null, unavailable)
+              : unavailable}
+          </strong>
+          {kvPct !== null && (
+            <div className="usage-track">
+              <i
+                className={kvPct >= 90 ? "red" : kvPct >= 75 ? "amber" : "blue"}
+                style={{ width: `${kvPct}%` }}
+              />
+            </div>
+          )}
+        </div>
+        <div className="detail-live-card">
+          <span>{t("scheduler.ttft")}</span>
+          <strong>{formatMs(runtime.ttft_ewma_ms, unavailable)}</strong>
+        </div>
+      </div>
+
+      <Tabs
+        value={tab}
+        onChange={(value) => {
+          if (value === "overview" || value === "metrics" || value === "models") {
+            onTabChange(value);
+          }
+        }}
+        className="node-tabs"
+      >
         <Tabs.List>
           <Tabs.Tab value="overview">{t("nav.overview")}</Tabs.Tab>
           <Tabs.Tab value="metrics">{t("details.metrics")}</Tabs.Tab>
@@ -181,7 +254,9 @@ export function NodeDetails({
         <Tabs.Panel value="overview" pt="md">
           <div className="detail-grid-layout">
             <RuntimeCard title={t("details.admission")}>
-              <div className="admission-callout">
+              <div
+                className={`admission-callout${node.admission.accepting_assignments ? "" : " warn"}`}
+              >
                 {node.admission.accepting_assignments ? (
                   <Check size={16} />
                 ) : (
@@ -275,10 +350,7 @@ export function NodeDetails({
                 label={t("details.status")}
                 value={<StatusBadge value={runtime.provider_state} />}
               />
-              <DataRow
-                label={t("details.provider")}
-                value={isVllm ? "vLLM 0.25+" : t("upstreams.openaiCompatible")}
-              />
+              <DataRow label={t("details.provider")} value={providerLabel} />
               <DataRow
                 label={t("details.bearerCredential")}
                 value={
@@ -299,11 +371,6 @@ export function NodeDetails({
           {observabilityPanel}
           <div className="metric-tile-grid">
             <MetricTile
-              icon={<Gauge size={16} />}
-              label={t("scheduler.ttft")}
-              value={formatMs(runtime.ttft_ewma_ms, unavailable)}
-            />
-            <MetricTile
               icon={<Activity size={16} />}
               label={t("scheduler.prefill")}
               value={runtime.pending_prefill_tokens?.toLocaleString(locale) ?? unavailable}
@@ -312,16 +379,6 @@ export function NodeDetails({
               icon={<Activity size={16} />}
               label={t("scheduler.decode")}
               value={runtime.pending_decode_tokens?.toLocaleString(locale) ?? unavailable}
-            />
-            <MetricTile
-              icon={<Activity size={16} />}
-              label={t("upstreams.localLoad")}
-              value={`${runtime.active} / ${runtime.max_concurrency}`}
-            />
-            <MetricTile
-              icon={<Server size={16} />}
-              label={t("details.upstreamDemand")}
-              value={`${running} / ${waiting}`}
             />
             <MetricTile
               icon={<Gauge size={16} />}

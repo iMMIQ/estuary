@@ -74,6 +74,8 @@ export function NodeEditor({
   const dirty = JSON.stringify(draft) !== JSON.stringify(baseDraft);
   const remoteDraft = conflict ? recordToDraft(conflict) : null;
   const merged = remoteDraft ? mergeDraft(baseDraft, draft, remoteDraft) : null;
+  const isEdit = state.mode === "edit";
+
   useEffect(() => {
     onDirtyChange(dirty);
   }, [dirty, onDirtyChange]);
@@ -87,6 +89,7 @@ export function NodeEditor({
     window.addEventListener("beforeunload", preventLeave);
     return () => window.removeEventListener("beforeunload", preventLeave);
   }, [dirty]);
+
   const resolveConflict = (keepChanges: boolean) => {
     if (!conflict || !remoteDraft || !merged) return;
     pending.current?.abort();
@@ -111,7 +114,7 @@ export function NodeEditor({
 
   const requestClose = () => {
     if (busy) return;
-    if (!dirty || window.confirm(t("editor.discard"))) onClose();
+    onClose();
   };
 
   const validate = () => {
@@ -133,6 +136,11 @@ export function NodeEditor({
     if (step === 0 && !validate()) return;
     if (step === 1 && !validate()) return;
     setStep((current) => Math.min(2, current + 1));
+  };
+
+  const submitSave = () => {
+    if (busy || checking || conflict) return;
+    if (validate()) void onSave({ ...state, draft, revision } as EditorState);
   };
 
   const testConnection = async () => {
@@ -218,7 +226,11 @@ export function NodeEditor({
 
       <Stepper
         active={step}
-        onStepClick={(nextStep) => !busy && nextStep < step && setStep(nextStep)}
+        onStepClick={(nextStep) => {
+          if (busy) return;
+          if (isEdit || nextStep < step) setStep(nextStep);
+        }}
+        allowNextStepsSelect={isEdit}
         className="node-stepper"
         size="sm"
       >
@@ -234,13 +246,12 @@ export function NodeEditor({
           event.preventDefault();
           if (busy || checking) return;
           if (step < 2) next();
-          else if (!conflict && validate())
-            void onSave({ ...state, draft, revision } as EditorState);
+          else submitSave();
         }}
       >
         <fieldset className="wizard-content" disabled={busy}>
           {conflict && (
-            <Alert color="amber" title={t("editor.conflictTitle")}>
+            <Alert color="amber" title={t("editor.conflictTitle")} m="md">
               <p>
                 {t("editor.conflictDescription", { before: revision, after: conflict.revision })}
               </p>
@@ -278,7 +289,7 @@ export function NodeEditor({
                   <TextInput
                     label={t("editor.nodeId")}
                     required
-                    disabled={state.mode === "edit"}
+                    disabled={isEdit}
                     value={draft.id}
                     error={errorText(errors.id)}
                     onChange={(event) =>
@@ -640,11 +651,32 @@ export function NodeEditor({
               color={preflight ? "green" : "red"}
               title={preflight ? t("editor.connectionVerified") : t("editor.connectionFailed")}
             >
-              {preflight
-                ? t("editor.connectionPassed", {
-                    provider: preflight.runtime.provider === "vllm" ? "vLLM" : "OpenAI-compatible",
-                  })
-                : preflightError}
+              {preflight ? (
+                <>
+                  <p>
+                    {t("editor.connectionPassed", {
+                      provider:
+                        preflight.runtime.provider === "vllm" ? "vLLM" : "OpenAI-compatible",
+                    })}
+                  </p>
+                  <div className="preflight-checks">
+                    <span className="preflight-check-pill">
+                      <Check size={12} /> {t("editor.checkConfig")}
+                    </span>
+                    <span className="preflight-check-pill">
+                      <Check size={12} /> {t("editor.checkProvider")}
+                      {preflight.runtime.provider_version
+                        ? ` (${preflight.runtime.provider_version})`
+                        : ""}
+                    </span>
+                    <span className="preflight-check-pill">
+                      <Check size={12} /> {t("editor.checkHealth")}
+                    </span>
+                  </div>
+                </>
+              ) : (
+                preflightError
+              )}
             </Alert>
           )}
         </fieldset>
@@ -668,6 +700,16 @@ export function NodeEditor({
           >
             {step === 0 ? t("common.cancel") : t("common.back")}
           </Button>
+          {isEdit && step < 2 && (
+            <Button
+              variant="light"
+              disabled={busy || checking || Boolean(conflict)}
+              leftSection={busy ? <LoaderCircle className="spin" size={15} /> : <Check size={15} />}
+              onClick={submitSave}
+            >
+              {t("editor.saveChanges")}
+            </Button>
+          )}
           <Button
             type="submit"
             disabled={busy || checking || Boolean(conflict)}
@@ -680,9 +722,9 @@ export function NodeEditor({
             }
           >
             {step === 2
-              ? state.mode === "create"
-                ? t("upstreams.addNode")
-                : t("editor.saveChanges")
+              ? isEdit
+                ? t("editor.saveChanges")
+                : t("upstreams.addNode")
               : t("common.next")}
           </Button>
         </footer>
