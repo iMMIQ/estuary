@@ -4,8 +4,6 @@
 
 Estuary exposes two HTTP planes on separate ports: a **public inference API** (`--listen`, default `0.0.0.0:8080`) and a **management control plane** (`--admin-listen`, default `127.0.0.1:9090`).
 
----
-
 ## Public Inference API
 
 Public routes are a strict allowlist. Unknown paths or unsupported HTTP methods return a protocol-shaped `404`.
@@ -45,8 +43,6 @@ Gateway errors match the caller's protocol (`{"error": {"message", "type", "para
 | `503 Service Unavailable` | No healthy/routable upstream node available for the requested model (includes `Retry-After: 1`). |
 | `504 Gateway Timeout` | Upstream did not return response headers before `ESTUARY_UPSTREAM_HEADER_TIMEOUT_MS`. |
 
----
-
 ## Protocol Compatibility & Shared Chat Backend
 
 Client `/v1/messages`, `/v1/responses`, and `/v1/chat/completions` all target upstream `/v1/chat/completions`, regardless of provider type (`openai`, `vllm`, or `orinfer`). Protocol conversion happens once before prefix lookup and node selection, independent of `User-Agent` or model family, using the vendored MIT-licensed `deepseek-recipe` protocol types (without DeepSeek prompt encoders, tokenizers, or sampling overrides). For `orinfer` nodes, Estuary additionally strips router-only and no-op default hints rejected by Orinfer's strict request schema (see [Orinfer Provider](orinfer.md#request-compatibility--engine-timings)).
@@ -81,8 +77,6 @@ Features that require stateful backend storage, server-side search, or non-Chat 
 - Server-side web search tool choices (`web_search*`);
 - Encrypted-only reasoning (`encrypted_content` without plaintext reasoning `content`);
 - Non-noop Anthropic `context_management.edits`.
-
----
 
 ## Client Configuration
 
@@ -119,8 +113,6 @@ requires_openai_auth = false
 ### OpenCode
 
 Configure an OpenAI-compatible provider pointing to `http://127.0.0.1:8080/v1` (supports both Chat Completions and Responses adapters).
-
----
 
 ## Management Control Plane API
 
@@ -173,11 +165,11 @@ Legacy read/drain aliases `GET /admin/nodes` and `PUT`/`DELETE /admin/nodes/{id}
 
 ### Embedded Management Application
 
-Served from `/admin/` out of embedded precompressed `.gz` assets (decompressed on the fly if the client does not advertise `Accept-Encoding: gzip`), the web UI provides:
+Served from `/admin/` out of embedded precompressed `.gz` assets (decompressed on the fly if the client does not accept gzip), the web UI includes:
 
-- **Navigation & Workspace**: Browser URL routing (`/admin/`, `/admin/upstreams/*`, `/admin/logs/*`), dark/light/system theme switching, English / Simplified Chinese localization, `Cmd/Ctrl+K` command palette, and live/pause refresh controls.
-- **Overview**: Bento fleet-status layout with interactive filter cards, smoothed interactive SVG throughput/latency charts (synchronized crosshairs, floating tooltips, `1m`/`5m`/`15m` windows), active client IPs, and click-to-prefill per-IP connection limits.
-- **Upstreams & Node Details**: Sortable, searchable, paginated node table with KV-cache bars, quick actions, runtime and `vllm`/`orinfer` telemetry tabs, model mapping/capability review, and drain/resume/delete controls.
-- **Node Editor**: Guided configuration form with provider presets (`vllm`, `orinfer`, `openai`), live contract validation, connection preflight testing (invalidated on draft edits), unsaved-changes confirmation modal, and optimistic revision-conflict resolution (reload or field-level merge).
-- **Session Logs**: Time/session filtering, cursor pagination, per-attempt latency waterfall bars, and expandable conversation / highlighted-JSON client and upstream payload views.
-- **Live Sync**: Subscribes to `/admin/api/events` for immediate config-change refreshes alongside 5-second visibility-aware polling with exponential backoff and explicit stale-data notices.
+- **Navigation**: URL routing (`/admin/`, `/admin/upstreams/*`, `/admin/logs/*`), light/dark/system theme switching, English / Simplified Chinese switching, and live/pause refresh controls.
+- **Overview**: Fleet counts with click-to-filter links, throughput and latency line charts (`1m`/`5m`/`15m` windows, synchronized crosshair tooltips), routing/capacity summaries, top client IPs, and per-IP connection limits.
+- **Upstreams & Node Details**: Sortable, searchable, paginated node table with KV-cache usage, quick actions, runtime and `vllm`/`orinfer` telemetry views, model mappings, and drain/resume/delete controls.
+- **Node Editor**: Multi-step form with provider presets (`vllm`, `orinfer`, `openai`), live validation, preflight connection testing, unsaved-changes confirmation, and revision-conflict resolution (reload or field-level merge).
+- **Session Logs**: Time and session filters, cursor pagination, per-attempt latency bars, and expandable conversation / highlighted-JSON payload views.
+- **Live Sync**: Subscribes to `/admin/api/events` for immediate config-change updates plus 5-second visibility-aware polling with backoff and stale-data banners.

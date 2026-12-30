@@ -2,8 +2,6 @@
 
 [README](README.md) | [Documentation Index](docs/README.md) | [Architecture](docs/architecture.md)
 
----
-
 ## Prerequisites & Toolchains
 
 Exact pinned versions live in the repository files (do not duplicate version numbers elsewhere):
@@ -13,8 +11,6 @@ Exact pinned versions live in the repository files (do not duplicate version num
 - **Scripts (optional)**: `python3`, `ruff`, `shellcheck`, `shfmt`, and `actionlint` for CI script checks; Playwright Chromium for browser E2E tests.
 
 Commit both `Cargo.lock` and `web/bun.lock` whenever updating dependencies.
-
----
 
 ## Building & Local Verification
 
@@ -63,8 +59,6 @@ shfmt -d -i 4 -ci deploy/*.sh
 actionlint
 ```
 
----
-
 ## Shared Configuration Contract
 
 Rust is the single source of truth for node schemas, defaults, validation limits, and admin DTOs:
@@ -86,19 +80,15 @@ Whenever you modify node configuration types, defaults, validation bounds, or sh
 
 Keep in mind the deliberate distinction between API deserialization defaults (`max_concurrency = 1`, `provider.type = "openai"`) and UI creation presets (`editor_node_defaults()`: `max_concurrency = 16`, `provider.type = "vllm"`), both defined in Rust. Normal frontend builds read the committed `config.ts` without needing Rust, and normal gateway builds do not link `ts-rs`.
 
----
-
 ## Vendored Protocol Libraries
 
-Estuary vendors a trimmed MIT-licensed subset of `deepseek-recipe` (`deepseek-recipe`, `deepseek-recipe-core`, `deepseek-recipe-macros`) under `vendor/deepseek-recipe/` strictly for Messages/Responses ↔ Chat protocol conversion. See [vendor/deepseek-recipe/ESTUARY.md](vendor/deepseek-recipe/ESTUARY.md) for local pruning notes and upgrade instructions. Do not enable DeepSeek-specific prompt encoders or tokenizers for generic backends.
-
----
+Estuary vendors a trimmed MIT-licensed subset of `deepseek-recipe` (`deepseek-recipe`, `deepseek-recipe-core`, `deepseek-recipe-macros`) under `vendor/deepseek-recipe/` for Messages/Responses ↔ Chat protocol conversion. See [vendor/deepseek-recipe/ESTUARY.md](vendor/deepseek-recipe/ESTUARY.md) for local pruning notes and upgrade instructions. Do not enable DeepSeek-specific prompt encoders or tokenizers for generic backends.
 
 ## Local Coding-Agent E2E Tests
 
 Opt-in Python harnesses in `tests/` drive real installed Claude Code, Codex, and OpenCode CLIs through Estuary. They isolate workspaces, CLI settings, and SQLite databases under `target/`, strip cloud credentials, verify actual local MCP / built-in tool execution using a random nonce, and check usage accounting, session logs, and released scheduler leases.
 
-Build the gateway binary first (`cargo build --locked`). Run `python3 <script> --help` for authoritative flags, timeouts, and output paths.
+Build the gateway binary first (`cargo build --locked`). Run `python3 <script> --help` for flags, timeouts, and output paths.
 
 | Script | Backend required | What it exercises |
 | --- | --- | --- |
@@ -123,8 +113,6 @@ target/local-e2e/llama.cpp/llama-server \
 ```
 
 Then run any CPU harness against `--upstream http://127.0.0.1:18000/v1 --model qwen35-cpu` (or against Ollama's loopback endpoint `http://127.0.0.1:11434/v1` with `--provider openai`).
-
----
 
 ## Performance Benchmarks
 
@@ -154,8 +142,6 @@ cargo test --lib thousand_turn_history -- --ignored --nocapture
 
 Run before/after comparisons on the same idle host, Rust toolchain, and release profile.
 
----
-
 ## Releases & Versioning
 
 Before tagging `vX.Y.Z`, update all three version locations in one commit:
@@ -166,10 +152,8 @@ Before tagging `vX.Y.Z`, update all three version locations in one commit:
 
 [.github/workflows/release.yml](.github/workflows/release.yml) verifies that the Git tag matches both `Cargo.toml` and `web/package.json`, runs the full check suite, cross-compiles static `amd64`/`arm64` musl binaries with `cargo-zigbuild`, and publishes `.tar.gz` + `.sha256` release artifacts.
 
----
-
 ## Documentation Guidelines
 
-- Keep all technical guides under `docs/` and `CONTRIBUTING.md` in **English**; keep `README.md`, `README.zh-CN.md`, and `README.ja.md` synchronized.
-- Follow **Single Source of Truth**: document each setting, route, metric, or security rule in its designated guide and link to it elsewhere instead of duplicating paragraphs.
-- Document current behavior only — do not leave retired fields, migration archaeology, PR test plans, or one-off host benchmark numbers in the guides.
+- Keep technical guides under `docs/` and `CONTRIBUTING.md` in English; keep `README.md`, `README.zh-CN.md`, and `README.ja.md` in sync.
+- Keep each setting, route, metric, or security rule in its designated guide and link to it elsewhere instead of duplicating paragraphs.
+- Document current behavior only; omit retired fields, migration notes, PR test plans, and one-off host benchmark numbers.

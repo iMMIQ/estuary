@@ -4,8 +4,6 @@
 
 The `vllm` provider integrates Estuary with vLLM's version endpoint, Prometheus telemetry, prompt rendering/tokenization endpoints, ZMQ KV-cache event stream, and per-request engine metrics.
 
----
-
 ## Requirements & Version Gate
 
 Estuary targets **vLLM 0.25.0 and newer**, including development and pre-release builds.
@@ -16,8 +14,6 @@ The monitor probes `GET /version` at the upstream origin and compares the numeri
 - Rejected: recognizable releases below `0.25.0` (even with suffixes), empty versions, malformed JSON, or failed version probes.
 
 An incompatible node enters `provider_state = incompatible` and is excluded from routing until a valid version is observed.
-
----
 
 ## Provider Interfaces
 
@@ -40,8 +36,6 @@ Estuary parses scalar `vllm:*` / `vllm_*` samples:
 - **Observability counters**: `prompt_tokens`, `generation_tokens`, `request_success`, `prefix_cache_queries`, `prefix_cache_hits`, and `num_preemptions` (with or without `_total`).
 
 Scheduling uses `observed_load = max(local_active, upstream_running + upstream_waiting)`. When fresh `upstream_waiting >= provider.waiting_threshold`, the node is temporarily removed from admission until telemetry reports recovery.
-
----
 
 ## Configuration
 
@@ -68,8 +62,6 @@ Validation rules:
 - `telemetry_stale_ms >= monitor_interval_ms`
 - `1 <= tokenize_cache_entries <= 65536`
 - `request_timeout_ms >= 1`, `waiting_threshold >= 1`
-
----
 
 ## ZMQ KV Events
 
@@ -111,33 +103,27 @@ vLLM accepts wildcard bind addresses (`tcp://*:5557`), whereas Estuary requires 
 - Estuary subscribes to `endpoint` **before** requesting replay from `replay_endpoint`, ensuring live events remain queued during catch-up.
 - Both vLLM 0.25 replay frames `(sequence, payload)` and vLLM 0.26+ frames `(topic, sequence, payload)` are accepted.
 - Replay must be contiguous. Disconnects, sequence gaps without replay recovery, sequence rollbacks, replay overflows, malformed MessagePack, conflicting block hashes, node unhealthiness, or `max_blocks` / `max_directory_bytes` limit violations immediately invalidate exact authority for that node.
-- While exact authority is suspended or invalid, Estuary falls back smoothly to approximate character-prefix affinity until replay or `AllBlocksCleared` re-establishes a trustworthy baseline.
-
----
+- While exact sync is suspended or invalid, Estuary falls back to approximate character-prefix affinity until replay or `AllBlocksCleared` re-establishes a valid baseline.
 
 ## Exact KV-Block Routing
 
 Because Messages, Responses, and Chat requests are all converted into the final Chat payload before routing, every client protocol shares the exact same tokenization and KV-matching pipeline:
 
-1. **Gating**: Remote tokenization runs only when `ESTUARY_PREFIX_ENABLED=true`, the approximate prefix ratio exceeds `ESTUARY_PREFIX_CACHE_THRESHOLD`, and at least one routable vLLM node for that model has an authoritative exact directory with `blocks > 0`. Pre-tokenized Completions (`prompt` as an integer token array) bypass this gate. Requests with non-null `cache_salt` or media blocks skip exact tokenization.
-2. **Shared pool cache & singleflight**: `VllmManager` maintains a shared bounded LRU tokenization cache (bounded by the highest configured `tokenize_cache_entries` across nodes and a 128 MiB byte cap), keyed by endpoint, public model, provider generation, and payload. Concurrent cache misses for the same key coalesce via singleflight so bursts do not stampede upstream `/render`.
-3. **Single-node deadline & fallback**: A cache miss queries the least-loaded ready vLLM node under one total `request_timeout_ms` deadline. Chat payloads call `/v1/chat/completions/render` (`return_mm_kwargs: false`); if that returns `403`/`404`/`405`/`501`, representable prompts (those without `tool_choice`, `parallel_tool_calls`, `reasoning_effort`, `response_format`, `structured_outputs`, `truncate_prompt_tokens`, or `documents`) fall back to `tokenize_path` on the same node. Any failure or timeout falls back to approximate routing.
+1. **Gating**: Remote tokenization runs only when `ESTUARY_PREFIX_ENABLED=true`, the approximate prefix ratio exceeds `ESTUARY_PREFIX_CACHE_THRESHOLD`, and at least one routable vLLM node for that model has a synced exact directory with `blocks > 0`. Pre-tokenized Completions (`prompt` as an integer token array) bypass this gate. Requests with non-null `cache_salt` or media blocks skip exact tokenization.
+2. **Shared pool cache & singleflight**: `VllmManager` maintains a shared LRU tokenization cache (bounded by the highest configured `tokenize_cache_entries` across nodes and a 128 MiB byte cap), keyed by endpoint, public model, provider generation, and payload. Concurrent cache misses for the same key coalesce via singleflight so bursts do not stampede upstream `/render`.
+3. **Single-node deadline & fallback**: A cache miss queries a healthy ready vLLM node under one total `request_timeout_ms` deadline. Chat payloads call `/v1/chat/completions/render` (`return_mm_kwargs: false`); if that returns `403`/`404`/`405`/`501`, representable prompts (those without `tool_choice`, `parallel_tool_calls`, `reasoning_effort`, `response_format`, `structured_outputs`, `truncate_prompt_tokens`, or `documents`) fall back to `tokenize_path` on the same node. Any failure or timeout falls back to approximate routing.
 4. **Conservative exact directory**:
    - Accepts only local GPU block events.
    - Ignores LoRA events and non-null `extra_keys`.
    - Multimodal prompts remain on approximate routing because token IDs alone do not identify multimodal KV keys.
    - Removals and clears delete exact blocks rather than guessing eviction.
-   - An authoritative exact match (including `0`) overrides approximate character history for that worker, so evicted prefixes do not retain stale affinity credit.
+   - A synced exact match (including `0`) overrides approximate character history for that worker, so evicted prefixes do not retain stale affinity credit.
    - Across multiple KV groups on a node, the usable matched prefix is the minimum match across groups.
-
----
 
 ## Topology & Pool Constraints
 
 - **One node per cache domain**: Each configured Estuary node should map to one addressable vLLM cache domain. If a single HTTP endpoint load-balances across hidden data-parallel ranks behind a proxy, Estuary cannot direct requests to the specific rank whose KV events it received. Expose ranks individually when rank-level locality is required.
 - **Tokenization equivalence**: All vLLM nodes mapped under the same public model name must share equivalent model weights/revisions, tokenizers, chat templates, and prompt-processing settings. Place incompatible pools under distinct public model names.
-
----
 
 ## Per-Request Engine Measurements
 

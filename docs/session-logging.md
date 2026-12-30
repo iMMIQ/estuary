@@ -14,8 +14,6 @@ estuary \
 - Newly created database files use Unix permissions `0600`.
 - Keep the database, `-wal`, and `-shm` files on a local filesystem (never NFS) and back up using SQLite's online backup API rather than copying only the main file.
 
----
-
 ## Configuration
 
 | Environment variable | CLI flag | Default | Validated range / Meaning |
@@ -29,16 +27,12 @@ estuary \
 | `ESTUARY_SESSION_LOG_CONTENT_RETENTION_DAYS` | `--session-log-content-retention-days` | `7` | Retention for captured payload roots (`1`–`retention_days`). |
 | `ESTUARY_SESSION_LOG_FLUSH_INTERVAL_MS` | `--session-log-flush-interval-ms` | `100` | Maximum batch flush interval when idle (`1`–`60000`). |
 
----
-
 ## Requests, Attempts & Sessions
 
 - Every `POST /v1/*` request receives a unique internal UUIDv7; reused client `x-request-id` values never collapse distinct records.
 - Upstream retries are stored as numbered `attempts` on the parent request with node ID, node instance, provider, endpoint, upstream model, adapter mode, HTTP status, retry reason, route score, prefix match, and load snapshot. Request-level usage reflects the final attempt; inspect per-attempt usage to see total upstream work across retries.
 - **Explicit session grouping**: Pass header `x-estuary-session-id` (up to 128 bytes) or JSON `metadata.session_id` (header takes precedence). Requests without an explicit ID remain ungrouped; Estuary does not infer sessions or conversation branches from prompt similarity.
 - **Inspection**: Browse via the **Session logs** view in `/admin/` or query `GET /admin/api/logs/{status,requests,requests/{id},sessions}` documented in [API & Clients](api.md#session-log-queries). Captured content is protected by management authentication and never exposed on the public listener.
-
----
 
 ## Storage, Deduplication & Retention
 
@@ -48,8 +42,6 @@ Seven SQLite tables (`sessions`, `requests`, `attempts`, `request_events`, `payl
 - **Non-streaming vs SSE capture**: Valid non-streaming JSON is stored normalized (`json`); invalid or truncated bodies become bounded `partial_text`. SSE streams are summarized into one payload per stage (`stream_summary` — text, reasoning, tool arguments, usage, terminal marker, and final Responses object when present) and marked `summary` or `partial` rather than storing raw wire bytes or one row per token.
 - **Reference-counted retention**: Maintenance runs once per minute in bounded passes (up to 1,000 expired requests, payloads, and orphaned sessions per pass), removing expired payload roots and garbage-collecting unreferenced blobs and sequence nodes while preserving prefixes still referenced by newer requests. Deletion marks SQLite pages reusable rather than immediately shrinking the file or performing secure erasure.
 
----
-
 ## Timings, Usage, and Outcomes
 
 - **Gateway timers (`timings_us`)**: Record `ingress_wait`, `body_read`, `tokenization`, `headers_ready`, `total`, and per-attempt `scheduler_wait`, `headers`, first chunk/output/visible text, upstream completion, and downstream backpressure wait. These are gateway-side observations affected by network and stream backpressure.
@@ -57,16 +49,12 @@ Seven SQLite tables (`sessions`, `requests`, `attempts`, `request_events`, `payl
 - **Token usage**: Missing usage stays `null`. Provider usage preserves cache-read, cache-write (`created_cache_tokens`, `cache_creation_input_tokens`, Responses `input_tokens_details.cache_write_tokens`), and reasoning counts. Anthropic client input totals sum reported uncached, cache-read, and cache-creation tokens; Responses input totals already include cached tokens. Metadata retains a redacted raw usage preview up to 4 KiB.
 - **Semantic outcomes & crash recovery**: HTTP status and semantic outcome are tracked separately (an HTTP `200` SSE stream can end with `error`, `cancelled`, or `unknown`). On Linux, crash recovery inspects host boot ID, PID, and process start time so overlapping live workers are not falsely marked interrupted.
 
----
-
 ## Redaction & Privacy
 
 Before hashing or persisting payloads and metadata, Estuary omits `Authorization`/`Cookie` headers and redacts common credential keys (`authorization`, `cookie`, `api_key`, `apikey`, `access_token`, `password`, `secret`, `refresh_token`) as well as embedded `sk-`, `sk_`, and `Bearer ` token patterns.
 
 > [!WARNING]
-> Automatic redaction is a bounded safety net, not a comprehensive DLP/secret scanner. Prompts, source code, tool outputs, and opaque tokens can still contain sensitive data. Set `ESTUARY_SESSION_LOG_CAPTURE_CONTENT=false` when storing request/response bodies is unacceptable.
-
----
+> Automatic redaction is only a basic safety net, not a full secret scanner. Prompts, source code, tool outputs, and opaque tokens can still contain sensitive data. Set `ESTUARY_SESSION_LOG_CAPTURE_CONTENT=false` when storing request/response bodies is unacceptable.
 
 ## Failure Isolation, Durability & Query Limits
 

@@ -4,8 +4,6 @@
 
 The `orinfer` provider integrates Estuary with single-model [Orinfer](https://github.com/iMMIQ/orinfer) servers via readiness/restart detection, Prometheus telemetry scraping, strict-schema request compatibility, and per-request engine timing observation.
 
----
-
 ## Requirements & Readiness Gate
 
 Estuary targets single-model `orinfer serve <model_dir>` instances exposing `/health` and `/metrics`.
@@ -15,9 +13,7 @@ During preflight and periodic monitoring (every 30 monitor ticks), Estuary probe
 - `status == "ready"`;
 - `lazy_loading` is not `true` (Orinfer's multi-model manager mode does not expose per-engine scheduling metrics; use single-model `orinfer serve` for `provider.type = "orinfer"`, or configure manager endpoints with `provider.type = "openai"`).
 
-When `/health` reports `version` or `instance_id` (falling back to a hash of `frontend_assets` when `instance_id` is absent), any change increments the node's provider generation, invalidates cached prefix ownership for that node, and resets engine telemetry baselines cleanly across restarts.
-
----
+When `/health` reports `version` or `instance_id` (falling back to a hash of `frontend_assets` when `instance_id` is absent), any change increments the node's provider generation, invalidates cached prefix ownership for that node, and resets engine telemetry baselines across restarts.
 
 ## Provider Interfaces & Telemetry
 
@@ -39,9 +35,7 @@ Estuary parses scalar `orinfer_*` samples into the unified provider telemetry mo
   - Prefix cache hit rate derives from `orinfer_cached_prompt_tokens_total` over `orinfer_prompt_tokens_total`;
   - Completed requests and admission deferrals read `orinfer_request_latency_seconds_count` and `orinfer_admission_deferrals_total`.
 
-Scheduling uses `observed_load = max(local_active, upstream_running + upstream_waiting)` and feeds `kv_cache_usage_ratio` into the KV-pressure preemption barrier. When fresh `upstream_waiting >= provider.waiting_threshold`, the node is temporarily removed from admission until telemetry recovers.
-
----
+Scheduling uses `observed_load = max(local_active, upstream_running + upstream_waiting)` and feeds `kv_cache_usage_ratio` into KV pressure scoring. When fresh `upstream_waiting >= provider.waiting_threshold`, the node is temporarily removed from admission until telemetry recovers.
 
 ## Configuration
 
@@ -75,8 +69,6 @@ Validation rules:
 - `telemetry_stale_ms >= monitor_interval_ms`
 - `request_timeout_ms >= 1`, `waiting_threshold >= 1`
 - `kv_events` is rejected for `orinfer` nodes (ZMQ KV events are specific to `vllm`).
-
----
 
 ## Request Compatibility & Engine Timings
 

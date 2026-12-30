@@ -2,9 +2,7 @@
 
 [Documentation Index](README.md) | [API & Clients](api.md) | [Session Logging](session-logging.md)
 
-Estuary maintains bounded, process-local operational telemetry for the embedded dashboard, `GET /admin/api/observability`, and OpenMetrics `GET /metrics`. Collection is always active, never reads session-log SQLite tables, and never stores prompt or response content.
-
----
+Estuary maintains process-local operational telemetry for the embedded dashboard, `GET /admin/api/observability`, and OpenMetrics `GET /metrics`. Collection is always active, never reads session-log SQLite tables, and never stores prompt or response content.
 
 ## Sampling, Smoothing & History
 
@@ -17,8 +15,6 @@ Estuary maintains bounded, process-local operational telemetry for the embedded 
 - **15-minute history charts**: Retains up to 180 five-second points (`900` seconds). Each point stores smoothed rates, rolling 5-minute `ttft_p95` and `queue_p95`, live pressure, and sampled peaks (`output`, `active`, `queued`, `waiting`, `kv_usage`). In-flight `active` peaks also track every request start/completion between ticks so sub-second bursts remain visible. A backward wall-clock jump clears chart history.
 - **Histograms**: 80 fixed bins (`0`, geometric boundaries starting at `0.0005` multiplying by `1.25`, and `+Inf` overflow). Units are seconds except `generation_rate` (tokens/s). Quantiles (`p50`, `p95`) are interpolated and return `null` if the rank falls in the overflow bin.
 - **Dashboard refresh**: The UI refreshes via `/admin/api/events` SSE notifications on config changes plus 5-second polling when visible (pausing in hidden tabs and backing off exponentially on failure while marking stale data).
-
----
 
 ## Metric Definitions
 
@@ -52,8 +48,6 @@ The upstream engine section reflects **all traffic processed by telemetry-enable
 - Valid idle observations report `0` and decay EWMA toward zero.
 - Estuary does not inject `stream_options.include_usage` into native passthrough requests; clients or upstreams must report usage for usage-dependent metrics.
 
----
-
 ## Observability API
 
 `GET /admin/api/observability` uses standard management authentication:
@@ -70,8 +64,6 @@ curl -H "Authorization: Bearer $ESTUARY_ADMIN_TOKEN" \
 ```
 
 Invalid `scope` or `window` returns `400`. Unknown node/model IDs return `200` with `selected: null` and empty `history`.
-
----
 
 ## OpenMetrics `/metrics` Reference
 
@@ -105,7 +97,7 @@ Invalid `scope` or `window` returns `400`. Unknown node/model IDs return `200` w
 | `estuary_node_kv_cache_usage_ratio` | Gauge | `node` | Latest upstream (`vllm` / `orinfer`) KV-cache utilization ratio (`0.0`–`1.0`). |
 | `estuary_node_exact_kv_blocks` | Gauge | `node` | Blocks tracked in the node's exact KV directory. |
 | `estuary_node_exact_kv_bytes` | Gauge | `node` | Accounted memory bytes of the node's exact KV directory. |
-| `estuary_node_exact_kv_ready` | Gauge | `node` | `1` if the node's exact KV directory is authoritative; else `0`. |
+| `estuary_node_exact_kv_ready` | Gauge | `node` | `1` if the node's exact KV directory is synced; else `0`. |
 
 ### Queue, Connection & Buffer Gauges
 
@@ -159,8 +151,6 @@ All carry labels `{scope, name}` where `scope` is `fleet`, `node`, or `model` (b
 | `estuary_session_log_write_errors_total` | Counter | SQLite write or recovery errors. |
 | `estuary_session_log_committed_total` | Counter | Completed requests committed to SQLite. |
 | `estuary_session_log_last_commit_timestamp_ms` | Gauge | Unix ms timestamp of the last committed batch. |
-
----
 
 ## Cardinality Bounds & Lifecycle
 

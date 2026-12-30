@@ -4,8 +4,6 @@
 
 Estuary separates **process settings** (immutable after startup; passed via CLI flags or `ESTUARY_*` environment variables) from **node & IP-limit settings** (persisted in SQLite and updated live via the management UI or API).
 
----
-
 ## Process Settings
 
 Every CLI flag has a matching `ESTUARY_*` environment variable. Run `estuary --help` to inspect compiled defaults.
@@ -67,10 +65,10 @@ Every CLI flag has a matching `ESTUARY_*` environment variable. Run `estuary --h
 | `ESTUARY_PREFILL_TOKEN_SCALE` | `--prefill-token-scale` | `4096` | Prefill tokens per score unit (before node weight). |
 | `ESTUARY_DECODE_TOKEN_SCALE` | `--decode-token-scale` | `1024` | Decode tokens per score unit (before node weight). |
 | `ESTUARY_TARGET_LATENCY_MS` | `--target-latency-ms` | `1000.0` | TTFT / header latency normalization denominator in milliseconds. |
-| `ESTUARY_TARGET_TPOT_MS` | `--target-tpot-ms` | `50.0` | Target inter-token latency (TPOT) SLO in milliseconds used by PSKS v2 avoidable TPOT hinge scoring. |
-| `ESTUARY_KV_PRESSURE_WEIGHT` | `--kv-pressure-weight` | `4.0` | Weight of smooth KV-cache preemption barrier and convex active-KV pressure in PSKS v2. |
-| `ESTUARY_EVICTION_WEIGHT` | `--eviction-weight` | `0.6` | Weight of high-water KV eviction risk for large incoming uncached prefills in PSKS v2. |
-| `ESTUARY_ADAPTIVE_PHYSICS` | `--adaptive-physics` | `true` | Enable PSKS v2 physics-grounded SLO-aware KV scheduling (`false` falls back to legacy linear scoring). |
+| `ESTUARY_TARGET_TPOT_MS` | `--target-tpot-ms` | `50.0` | Target inter-token latency (TPOT) in milliseconds for adaptive TPOT scoring. |
+| `ESTUARY_KV_PRESSURE_WEIGHT` | `--kv-pressure-weight` | `4.0` | Weight of high KV-cache usage and preemption penalties in adaptive scoring. |
+| `ESTUARY_EVICTION_WEIGHT` | `--eviction-weight` | `0.6` | Weight of KV eviction risk penalty for large cold prompts on warm, high-usage nodes. |
+| `ESTUARY_ADAPTIVE_SCORING` | `--adaptive-scoring` | `true` | Enable adaptive latency, KV-pressure, and cache-aware scoring (CLI alias `--adaptive-physics`; `false` uses the simpler linear weighted sum). |
 | `ESTUARY_REQUEST_STATS_STALE_MS` | `--request-stats-stale-ms` | `60000` | Staleness window for per-node latency, error, and typical output token samples. |
 | `ESTUARY_PREFIX_ENABLED` | `--prefix-enabled` | `true` | Enable prompt-prefix cache affinity (exact and approximate). |
 | `ESTUARY_PREFIX_CACHE_THRESHOLD` | `--prefix-cache-threshold` | `0.5` | Minimum approximate match ratio (`0.0`–`1.0`) for approximate credit and remote vLLM tokenization gating. |
@@ -104,11 +102,9 @@ Every CLI flag has a matching `ESTUARY_*` environment variable. Run `estuary --h
 
 Session logging is disabled by default and configured via eight `--session-log-*` / `ESTUARY_SESSION_LOG_*` options documented in [Session Logging](session-logging.md#configuration).
 
----
-
 ## Node Configuration
 
-Nodes are persisted in SQLite (`node_configs`) and managed through `/admin/` or `/admin/api/nodes`. Every document is strictly validated (`deny_unknown_fields`).
+Nodes are persisted in SQLite (`node_configs`) and managed through `/admin/` or `/admin/api/nodes`. Unknown fields are rejected (`deny_unknown_fields`).
 
 | Field | Required | Default (API / UI preset) | Description |
 | --- | --- | --- | --- |
@@ -161,8 +157,6 @@ Every stored node carries an integer `revision`. Updates require the current `re
 
 Any configuration replacement clears cached prefix/KV ownership for that node and restarts its provider monitors. `DELETE /admin/api/nodes/{id}` drains the node and waits for all active leases across every live configuration generation to finish before deleting; if draining times out, it returns `409 Conflict` (`node_still_active`) and leaves the node draining.
 
----
-
 ## Security Model
 
 ### Public Inference Listener
@@ -181,6 +175,6 @@ Any configuration replacement clears cached prefix/KV ownership for that node an
 
 - **Inbound header scrubbing**: Estuary strips `authorization`, `cookie`, `x-api-key`, `openai-organization`, `openai-project`, all `anthropic-*` headers, `x-request-id`, `x-gateway-request-id`, `content-length`, and hop-by-hop headers before forwarding, injecting only the selected node's configured credentials and custom headers.
 - **No redirects**: Upstream HTTP redirects are disabled (`Policy::none()`) to prevent credential leakage and SSRF pivots.
-- **Encryption at rest**: Set `ESTUARY_CONFIG_ENCRYPTION_KEY` to encrypt node `api_key` and `headers` values before writing to SQLite using BLAKE3 XOF stream encryption with Encrypt-then-MAC (`enc:v1:<base64>`) bound via AAD to the node ID and field name. Legacy plaintext records remain readable when the key is introduced and are encrypted on next save; if a database contains `enc:v1:` secrets, startup and reads fail cleanly unless `ESTUARY_CONFIG_ENCRYPTION_KEY` is provided. When `ESTUARY_CONFIG_ENCRYPTION_KEY` is unset, stored secrets are plaintext in SQLite — protect the database, `-wal`, snapshots, and backups accordingly. Management API responses always redact stored `api_key` and `headers` values.
+- **Encryption at rest**: Set `ESTUARY_CONFIG_ENCRYPTION_KEY` to encrypt node `api_key` and `headers` values before writing to SQLite using BLAKE3 XOF stream encryption with Encrypt-then-MAC (`enc:v1:<base64>`) bound via AAD to the node ID and field name. Legacy plaintext records remain readable when the key is introduced and are encrypted on next save; if a database contains `enc:v1:` secrets, startup and reads fail unless `ESTUARY_CONFIG_ENCRYPTION_KEY` is provided. When unset, stored secrets remain plaintext in SQLite, so protect the database, `-wal`, snapshots, and backups accordingly. Management API responses always redact stored `api_key` and `headers` values.
 - **vLLM ZMQ transport**: ZMQ KV-event publish and replay sockets carry no application-level authentication or encryption; restrict them to a private network.
 - **Retry semantics**: Generation retries (`ESTUARY_RETRY_MAX_ATTEMPTS > 1`) are at-least-once and can duplicate upstream compute or billing. Default is `1` (no retry).
