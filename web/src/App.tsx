@@ -7,6 +7,7 @@ import {
   useMantineColorScheme,
 } from "@mantine/core";
 import {
+  Activity,
   AlertTriangle,
   Check,
   Languages,
@@ -15,7 +16,6 @@ import {
   MessagesSquare,
   Monitor,
   Moon,
-  Plus,
   Server,
   Sun,
   Trash2,
@@ -175,8 +175,8 @@ export default function App() {
   const historyModeRef = useRef<"push" | "replace">("replace");
 
   const metricsQuery = new URLSearchParams({
-    scope: selectedNodeId ? "node" : metricsModel ? "model" : "fleet",
-    id: selectedNodeId ?? metricsModel,
+    scope: selectedNodeId ? "node" : view === "metrics" && metricsModel ? "model" : "fleet",
+    id: selectedNodeId ?? (view === "metrics" ? metricsModel : ""),
     window: String(metricsWindow),
   }).toString();
 
@@ -373,7 +373,7 @@ export default function App() {
     setMetricsModel(nextModel);
   }, []);
 
-  const metricsPanel = (
+  const nodeMetricsPanel = (
     <ObservabilityPanel
       data={observability}
       stale={metricsStale}
@@ -499,6 +499,14 @@ export default function App() {
           </button>
           <button
             type="button"
+            className={view === "metrics" && !selectedNode && !editor ? "active" : ""}
+            onClick={() => changeView("metrics")}
+          >
+            <Activity size={16} />
+            <span>{t("nav.metrics")}</span>
+          </button>
+          <button
+            type="button"
             className={view === "upstreams" || selectedNode || editor ? "active" : ""}
             onClick={() => changeView("upstreams")}
           >
@@ -593,7 +601,7 @@ export default function App() {
             />
           ) : selectedNode ? (
             <NodeDetails
-              observabilityPanel={metricsPanel}
+              observabilityPanel={nodeMetricsPanel}
               node={selectedNode}
               tab={detailTab}
               onTabChange={(nextTab) => {
@@ -612,9 +620,24 @@ export default function App() {
               onSelectId={setLogRequestId}
               onOpenNode={(nodeId) => openNodeById(nodeId)}
             />
+          ) : view === "metrics" ? (
+            <ObservabilityPanel
+              standalone
+              data={observability}
+              stale={metricsStale}
+              loading={metricsLoading}
+              window={metricsWindow}
+              onWindow={handleMetricsWindow}
+              model={metricsModel}
+              onModel={handleMetricsModel}
+              onSelectNode={(nodeId) => openNodeById(nodeId, "metrics")}
+              refreshing={refreshing}
+              onRefresh={() => void refresh()}
+            />
           ) : view === "overview" ? (
             <Overview
-              observabilityPanel={metricsPanel}
+              observability={observability}
+              metricsStale={metricsStale}
               loading={loading}
               nodesLoaded={nodesLoaded}
               status={status}
@@ -625,6 +648,7 @@ export default function App() {
               onTogglePaused={() => setPaused((value) => !value)}
               onRefresh={() => void refresh()}
               onAdd={openAdd}
+              onOpenMetrics={() => changeView("metrics")}
               onShowNodes={() => changeView("upstreams")}
               onFilterNodes={(nextFilter) => {
                 setFilter(nextFilter);
@@ -636,7 +660,6 @@ export default function App() {
             />
           ) : (
             <Upstreams
-              observabilityPanel={metricsPanel}
               metrics={observability?.nodes ?? []}
               nodes={nodes}
               busy={busy}
@@ -670,6 +693,14 @@ export default function App() {
           </button>
           <button
             type="button"
+            className={view === "metrics" ? "active" : ""}
+            onClick={() => changeView("metrics")}
+          >
+            <Activity size={16} />
+            {t("nav.metrics")}
+          </button>
+          <button
+            type="button"
             className={view === "upstreams" ? "active" : ""}
             onClick={() => changeView("upstreams")}
           >
@@ -683,10 +714,6 @@ export default function App() {
           >
             <MessagesSquare size={16} />
             {t("nav.logs")}
-          </button>
-          <button type="button" onClick={openAdd}>
-            <Plus size={16} />
-            {t("nav.add")}
           </button>
         </nav>
       )}

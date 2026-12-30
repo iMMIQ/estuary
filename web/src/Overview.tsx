@@ -1,6 +1,6 @@
-import { Button, TextInput, Tooltip } from "@mantine/core";
-import { AlertTriangle, Plus, RefreshCw, ShieldCheck, Trash2 } from "lucide-react";
-import { type ReactNode, useState } from "react";
+import { Alert, Button, TextInput, Tooltip } from "@mantine/core";
+import { AlertTriangle, ArrowRight, Plus, RefreshCw, ShieldCheck, Trash2 } from "lucide-react";
+import { useState } from "react";
 import {
   isDraining,
   isNotReady,
@@ -10,13 +10,17 @@ import {
   summarizeVllm,
   UsageRow,
 } from "./admin-metrics";
+import { ComboBarLineChart, Sparkline, TimeSeriesChart } from "./charts/ChartPrimitives";
+import { SyncedChartGroup } from "./charts/SyncedChartContext";
 import { useTranslation } from "./i18n";
-import type { GatewayStatus, NodeRecord } from "./types";
+import { metricDuration, metricNumber, metricPercent } from "./metric-series";
+import type { GatewayStatus, NodeRecord, Observability } from "./types";
 import type { NodeFilter } from "./Upstreams";
-import { formatBytes, formatCompactNumber, formatMs, OverviewSkeleton, StatusBadge } from "./ui";
+import { formatBytes, OverviewSkeleton, StatusBadge } from "./ui";
 
 export function Overview({
-  observabilityPanel,
+  observability,
+  metricsStale,
   status,
   nodes,
   lastSync,
@@ -25,6 +29,7 @@ export function Overview({
   onTogglePaused,
   onRefresh,
   onAdd,
+  onOpenMetrics,
   onShowNodes,
   onFilterNodes,
   onSelectNode,
@@ -33,7 +38,8 @@ export function Overview({
   loading,
   nodesLoaded,
 }: {
-  observabilityPanel: ReactNode;
+  observability: Observability | null;
+  metricsStale: boolean;
   loading: boolean;
   nodesLoaded: boolean;
   status: GatewayStatus | null;
@@ -44,6 +50,7 @@ export function Overview({
   onTogglePaused: () => void;
   onRefresh: () => void;
   onAdd: () => void;
+  onOpenMetrics: () => void;
   onShowNodes: () => void;
   onFilterNodes: (filter: NodeFilter) => void;
   onSelectNode: (node: NodeRecord) => void;
@@ -63,6 +70,20 @@ export function Overview({
   const [ip, setIp] = useState("");
   const [limit, setLimit] = useState("1");
   const [ipBusy, setIpBusy] = useState(false);
+
+  const fleet = observability?.fleet ?? null;
+  const points = observability?.history ?? [];
+  const windowSeconds = observability?.window_seconds ?? 300;
+  const stepSeconds = observability?.step_seconds ?? 5;
+  const endUnixMs = observability?.generated_at_unix_ms ?? Date.now();
+
+  const num = (value: number | null | undefined) => metricNumber(value, locale);
+  const pct = (value: number | null | undefined) => metricPercent(value, locale);
+  const dur = (value: number | null | undefined) => metricDuration(value, locale);
+
+  const outputRate = fleet?.window_rates.output ?? fleet?.rates.output.smoothed ?? null;
+  const inputRate = fleet?.window_rates.input ?? fleet?.rates.input.smoothed ?? null;
+  const completedRate = fleet?.window_rates.completed ?? fleet?.rates.completed.smoothed ?? null;
 
   if (loading) {
     return (
@@ -172,7 +193,194 @@ export function Overview({
         </div>
       </section>
 
-      {observabilityPanel}
+      {metricsStale && (
+        <Alert color="yellow" role="status">
+          {t("metrics.stale")}
+        </Alert>
+      )}
+
+      <section className="overview-kpi-grid" aria-label={t("metrics.title")}>
+        <div className="overview-kpi-card">
+          <span>{t("metrics.output")}</span>
+          <div className="overview-kpi-main">
+            <strong>
+              {num(outputRate)} <span className="metric-unit">tok/s</span>
+            </strong>
+            <Sparkline
+              points={points}
+              read={(pt) => pt.rates.output.smoothed}
+              windowSeconds={windowSeconds}
+              stepSeconds={stepSeconds}
+              endUnixMs={endUnixMs}
+              color="blue"
+              label={t("metrics.output")}
+            />
+          </div>
+          <small>
+            {t("metrics.input")} {num(inputRate)} tok/s
+          </small>
+        </div>
+
+        <div className="overview-kpi-card">
+          <span>{t("metrics.completed")}</span>
+          <div className="overview-kpi-main">
+            <strong>
+              {num(completedRate)} <span className="metric-unit">req/s</span>
+            </strong>
+            <Sparkline
+              points={points}
+              read={(pt) => pt.rates.completed.smoothed}
+              windowSeconds={windowSeconds}
+              stepSeconds={stepSeconds}
+              endUnixMs={endUnixMs}
+              color="green"
+              label={t("metrics.completed")}
+            />
+          </div>
+          <small>
+            {t("metrics.failure")} {pct(fleet?.failure_ratio)} · {t("metrics.retries")}{" "}
+            {num(fleet?.window.retries ?? 0)}
+          </small>
+        </div>
+
+        <div className="overview-kpi-card">
+          <span>{t("metrics.ttft95")}</span>
+          <div className="overview-kpi-main">
+            <strong>{dur(fleet?.latency.ttft.p95)}</strong>
+            <Sparkline
+              points={points}
+              read={(pt) => (pt.latency.ttft_p95 === null ? null : pt.latency.ttft_p95 * 1000)}
+              windowSeconds={windowSeconds}
+              stepSeconds={stepSeconds}
+              endUnixMs={endUnixMs}
+              color="amber"
+              label={t("metrics.ttft95")}
+            />
+          </div>
+          <small>
+            {t("metrics.singleSpeed")} {num(fleet?.latency.generation_rate.p50)} tok/s
+          </small>
+        </div>
+
+        <div className="overview-kpi-card">
+          <span>{t("metrics.active")}</span>
+          <div className="overview-kpi-main">
+            <strong>
+              {num(fleet?.pressure.active)}
+              {fleet?.pressure.capacity ? ` / ${num(fleet.pressure.capacity)}` : ""}
+            </strong>
+            <Sparkline
+              points={points}
+              read={(pt) => pt.peaks.active}
+              windowSeconds={windowSeconds}
+              stepSeconds={stepSeconds}
+              endUnixMs={endUnixMs}
+              color="blue"
+              label={t("metrics.active")}
+            />
+          </div>
+          <small>
+            {fleet?.pressure.kv_usage != null
+              ? `KV ${pct(fleet.pressure.kv_usage)} · ${t("metrics.cacheGateway")} ${pct(fleet.cache_hit_ratio)}`
+              : `${t("metrics.cacheGateway")} ${pct(fleet?.cache_hit_ratio)}`}
+          </small>
+        </div>
+      </section>
+
+      <section className="overview-charts-section">
+        <div className="overview-charts-header">
+          <h2>{t("metrics.title")}</h2>
+          <Button
+            variant="subtle"
+            size="compact-xs"
+            rightSection={<ArrowRight size={13} />}
+            onClick={onOpenMetrics}
+          >
+            {t("metrics.openFull")}
+          </Button>
+        </div>
+        <SyncedChartGroup
+          scopeKey={`overview:${observability?.instance_id ?? ""}:${windowSeconds}`}
+        >
+          <div className="metric-trends">
+            <ComboBarLineChart
+              chartId="overview-requests"
+              title={t("metrics.requests")}
+              lineUnit="req/s"
+              barUnit={t("metrics.eventsUnit")}
+              points={points}
+              windowSeconds={windowSeconds}
+              stepSeconds={stepSeconds}
+              endUnixMs={endUnixMs}
+              lines={[
+                {
+                  key: "incoming",
+                  label: t("metrics.incoming"),
+                  color: "blue",
+                  read: (pt) => pt.rates.incoming.smoothed,
+                },
+                {
+                  key: "completed",
+                  label: t("metrics.completed"),
+                  color: "green",
+                  emphasis: true,
+                  read: (pt) => pt.rates.completed.smoothed,
+                },
+              ]}
+              bars={[
+                {
+                  key: "failed",
+                  label: t("metrics.failed"),
+                  color: "red",
+                  read: (pt) => pt.events.failed,
+                },
+                {
+                  key: "cancelled",
+                  label: t("metrics.cancelled"),
+                  color: "slate",
+                  read: (pt) => pt.events.cancelled,
+                },
+              ]}
+            />
+            <TimeSeriesChart
+              chartId="overview-ttft"
+              title={t("metrics.ttftTrend")}
+              unit="ms"
+              points={points}
+              windowSeconds={windowSeconds}
+              stepSeconds={stepSeconds}
+              endUnixMs={endUnixMs}
+              band={{
+                low: (pt) => (pt.latency.ttft_p50 === null ? null : pt.latency.ttft_p50 * 1000),
+                high: (pt) => (pt.latency.ttft_p95 === null ? null : pt.latency.ttft_p95 * 1000),
+                color: "blue",
+              }}
+              lines={[
+                {
+                  key: "p50",
+                  label: "P50",
+                  color: "green",
+                  read: (pt) => (pt.latency.ttft_p50 === null ? null : pt.latency.ttft_p50 * 1000),
+                },
+                {
+                  key: "p95",
+                  label: "P95",
+                  color: "blue",
+                  emphasis: true,
+                  read: (pt) => (pt.latency.ttft_p95 === null ? null : pt.latency.ttft_p95 * 1000),
+                },
+                {
+                  key: "p99",
+                  label: "P99",
+                  color: "amber",
+                  dashed: true,
+                  read: (pt) => (pt.latency.ttft_p99 === null ? null : pt.latency.ttft_p99 * 1000),
+                },
+              ]}
+            />
+          </div>
+        </SyncedChartGroup>
+      </section>
 
       <div className="overview-columns">
         <div className="overview-stack">
@@ -237,30 +445,13 @@ export function Overview({
                   </strong>
                 </div>
                 <div className="routing-signal">
-                  <span>{t("overview.preemptions")}</span>
+                  <span>{t("overview.routableNodes")}</span>
                   <strong>
-                    {vllm.preemptions === null
-                      ? "--"
-                      : formatCompactNumber(vllm.preemptions, locale)}
+                    {status?.fleet.routable_nodes ?? "--"} / {status?.fleet.total_nodes ?? "--"}
                   </strong>
                 </div>
               </div>
               <div className="scheduler-inline-grid">
-                <div className="routing-signal">
-                  <span>{t("scheduler.maxTtft")}</span>
-                  <strong>
-                    {nodes.some((node) => node.runtime.ttft_ewma_ms != null)
-                      ? formatMs(
-                          Math.max(
-                            ...nodes.flatMap((node) =>
-                              node.runtime.ttft_ewma_ms == null ? [] : [node.runtime.ttft_ewma_ms],
-                            ),
-                          ),
-                          "--",
-                        )
-                      : "--"}
-                  </strong>
-                </div>
                 <div className="routing-signal">
                   <span>{t("scheduler.prefill")}</span>
                   <strong>
@@ -283,6 +474,10 @@ export function Overview({
                       : "--"}
                   </strong>
                 </div>
+                <div className="routing-signal">
+                  <span>{t("metrics.cacheEngine")}</span>
+                  <strong>{pct(fleet?.engine.cache_hit_ratio)}</strong>
+                </div>
               </div>
             </div>
           </section>
@@ -291,7 +486,7 @@ export function Overview({
         <div className="overview-stack">
           <section className="dashboard-panel">
             <div className="panel-header">
-              <h2>{t("overview.capacity")}</h2>
+              <h2>{t("overview.queueMemory")}</h2>
             </div>
             <div className="usage-list">
               <UsageRow
@@ -301,32 +496,10 @@ export function Overview({
                 tone="green"
               />
               <UsageRow
-                label={t("overview.availableCapacity")}
-                value={status?.fleet.available_concurrency ?? null}
-                total={totalConcurrency}
-                tone="blue"
-                warnOnHigh={false}
-              />
-              <UsageRow
                 label={t("overview.publicConnections")}
                 value={status?.connections?.public ?? null}
                 total={status?.connections?.max_public ?? null}
               />
-              <div className="panel-stat-row">
-                <span>{t("overview.routableNodes")}</span>
-                <strong>
-                  {status?.fleet.routable_nodes ?? "--"}{" "}
-                  <small>/ {status?.fleet.total_nodes ?? "--"}</small>
-                </strong>
-              </div>
-            </div>
-          </section>
-
-          <section className="dashboard-panel">
-            <div className="panel-header">
-              <h2>{t("overview.queueMemory")}</h2>
-            </div>
-            <div className="usage-list">
               <UsageRow
                 label={t("overview.queuedRequests")}
                 value={status?.queue.requests ?? null}

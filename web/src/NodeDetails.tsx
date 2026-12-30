@@ -1,19 +1,7 @@
 import { Button, Tabs } from "@mantine/core";
-import {
-  Activity,
-  AlertTriangle,
-  ArrowLeft,
-  Check,
-  Edit3,
-  Gauge,
-  Layers3,
-  PauseCircle,
-  Play,
-  Trash2,
-} from "lucide-react";
+import { AlertTriangle, ArrowLeft, Check, Edit3, PauseCircle, Play, Trash2 } from "lucide-react";
 import type { ReactNode } from "react";
 import { useTranslation } from "./i18n";
-import { metricNumber } from "./metric-series";
 import { effectiveCapability, effectiveModelMappings, hasProviderTelemetry } from "./node-config";
 import type { DetailTab } from "./router";
 import type { NodeRecord } from "./types";
@@ -27,28 +15,6 @@ import {
   ProtocolReviewList,
   StatusBadge,
 } from "./ui";
-
-function metricRate(
-  value: number | null | undefined,
-  unit: string,
-  locale: string,
-  unavailable: string,
-): string {
-  if (value == null || !Number.isFinite(value)) return unavailable;
-  return `${metricNumber(value, locale)} ${unit}`;
-}
-
-function MetricTile({ icon, label, value }: { icon: ReactNode; label: string; value: ReactNode }) {
-  return (
-    <div>
-      {icon}
-      <span>
-        {label}
-        <strong>{value}</strong>
-      </span>
-    </div>
-  );
-}
 
 function RuntimeCard({ title, children }: { title: string; children: ReactNode }) {
   return (
@@ -381,67 +347,6 @@ export function NodeDetails({
 
         <Tabs.Panel value="metrics" pt="md">
           {observabilityPanel}
-          <div className="metric-tile-grid">
-            <MetricTile
-              icon={<Activity size={16} />}
-              label={t("scheduler.prefill")}
-              value={runtime.pending_prefill_tokens?.toLocaleString(locale) ?? unavailable}
-            />
-            <MetricTile
-              icon={<Activity size={16} />}
-              label={t("scheduler.decode")}
-              value={runtime.pending_decode_tokens?.toLocaleString(locale) ?? unavailable}
-            />
-            <MetricTile
-              icon={<Gauge size={16} />}
-              label={t("vllm.promptThroughput")}
-              value={metricRate(
-                telemetry ? runtime.prompt_tokens_per_second : null,
-                "tok/s",
-                locale,
-                unavailable,
-              )}
-            />
-            <MetricTile
-              icon={<Gauge size={16} />}
-              label={t("vllm.generationThroughput")}
-              value={metricRate(
-                telemetry ? runtime.generation_tokens_per_second : null,
-                "tok/s",
-                locale,
-                unavailable,
-              )}
-            />
-            <MetricTile
-              icon={<Activity size={16} />}
-              label={t("vllm.completedRequests")}
-              value={metricRate(
-                telemetry ? runtime.requests_per_second : null,
-                "req/s",
-                locale,
-                unavailable,
-              )}
-            />
-            <MetricTile
-              icon={<Layers3 size={16} />}
-              label={t("details.gpuPrefix")}
-              value={`${formatPercent(telemetry ? runtime.kv_cache_usage : null, unavailable)} / ${formatPercent(telemetry ? runtime.prefix_cache_hit_rate : null, unavailable)}`}
-            />
-            <MetricTile
-              icon={<AlertTriangle size={16} />}
-              label={t("details.preemptions")}
-              value={
-                !telemetry || runtime.preemptions_total == null
-                  ? unavailable
-                  : runtime.preemptions_total.toLocaleString(locale)
-              }
-            />
-            <MetricTile
-              icon={<Gauge size={16} />}
-              label={t("details.latencyError")}
-              value={`${Math.round(runtime.latency_ewma_ms)} ms / ${(runtime.error_ewma * 100).toFixed(2)}%`}
-            />
-          </div>
         </Tabs.Panel>
 
         <Tabs.Panel value="models" pt="md">

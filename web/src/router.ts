@@ -1,4 +1,4 @@
-export type MainView = "overview" | "upstreams" | "logs";
+export type MainView = "overview" | "metrics" | "upstreams" | "logs";
 export type DetailTab = "overview" | "metrics" | "models";
 
 export interface RouteState {
@@ -11,7 +11,7 @@ export interface RouteState {
   metricsModel: string;
 }
 
-const VALID_WINDOWS = new Set([60, 300, 900]);
+const VALID_WINDOWS = new Set([60, 300, 900, 3600]);
 const VALID_TABS = new Set<DetailTab>(["overview", "metrics", "models"]);
 const ADMIN_BASE = "/admin";
 
@@ -40,6 +40,18 @@ export function parseRoute(pathname: string, search: string): RouteState {
   const segments = stripAdminBase(pathname)
     .split("/")
     .filter((segment) => segment.length > 0);
+
+  if (segments[0] === "metrics") {
+    return {
+      view: "metrics",
+      selectedNodeId: null,
+      editorMode: null,
+      detailTab: "overview",
+      logRequestId: null,
+      metricsWindow,
+      metricsModel,
+    };
+  }
 
   if (segments[0] === "upstreams") {
     if (segments[1] === "new") {
@@ -122,17 +134,18 @@ export function formatRouteUrl(route: RouteState): string {
     path = `${ADMIN_BASE}/upstreams/${encodeURIComponent(route.selectedNodeId)}`;
     if (route.detailTab !== "overview") params.set("tab", route.detailTab);
     if (route.metricsWindow !== 300) params.set("window", String(route.metricsWindow));
-  } else if (route.view === "upstreams") {
-    path = `${ADMIN_BASE}/upstreams`;
+  } else if (route.view === "metrics") {
+    path = `${ADMIN_BASE}/metrics`;
     if (route.metricsWindow !== 300) params.set("window", String(route.metricsWindow));
     if (route.metricsModel) params.set("model", route.metricsModel);
+  } else if (route.view === "upstreams") {
+    path = `${ADMIN_BASE}/upstreams`;
   } else if (route.view === "logs") {
     path = route.logRequestId
       ? `${ADMIN_BASE}/logs/${encodeURIComponent(route.logRequestId)}`
       : `${ADMIN_BASE}/logs`;
   } else {
     if (route.metricsWindow !== 300) params.set("window", String(route.metricsWindow));
-    if (route.metricsModel) params.set("model", route.metricsModel);
   }
 
   const query = params.toString();

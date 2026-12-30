@@ -1,270 +1,24 @@
-import { Alert, Badge, SegmentedControl, Select, Table } from "@mantine/core";
-import { ChevronRight } from "lucide-react";
-import { useEffect, useId, useRef, useState } from "react";
+import { Alert, Badge, Button, SegmentedControl, Select, Table, Tabs } from "@mantine/core";
+import { RefreshCw } from "lucide-react";
+import { useState } from "react";
+import { ComboBarLineChart, StackedBreakdownBar, TimeSeriesChart } from "./charts/ChartPrimitives";
+import { SyncedChartGroup } from "./charts/SyncedChartContext";
 import { useTranslation } from "./i18n";
-import {
-  chartPath,
-  finiteMetric,
-  metricNumber,
-  metricPercent,
-  nearestSample,
-  niceCeiling,
-} from "./metric-series";
-import type { HistoryPoint, Observability, ScopeMetrics } from "./types";
-import { formatBytes, HelpTip } from "./ui";
+import { finiteMetric, metricDuration, metricNumber, metricPercent } from "./metric-series";
+import type { Observability, ScopeMetrics } from "./types";
+import { HelpTip } from "./ui";
 
-type Line = { label: string; read: (point: HistoryPoint) => number | null; dashed?: boolean };
-
-function Trend({
-  title,
-  unit,
-  data,
-  lines,
-  selectedAt,
-  activeChart,
-  onInspect,
-  onClearInspect,
-}: {
-  title: string;
-  unit: string;
-  data: Observability;
-  lines: Line[];
-  selectedAt: number | null;
-  activeChart: boolean;
-  onInspect: (value: number, fromChart: boolean) => void;
-  onClearInspect: () => void;
-}) {
-  const { t, locale } = useTranslation();
-  const box = useRef<HTMLDivElement>(null);
-  const id = useId();
-  const [width, setWidth] = useState(480);
-
-  useEffect(() => {
-    if (!box.current) return;
-    const observer = new ResizeObserver(([entry]) => {
-      if (entry && entry.contentRect.width > 0) setWidth(entry.contentRect.width);
-    });
-    observer.observe(box.current);
-    return () => observer.disconnect();
-  }, []);
-
-  const history = data.history;
-  const left = 48;
-  const right = Math.max(left + 1, width - 12);
-  const top = 14;
-  const bottom = 132;
-  const start = data.generated_at_unix_ms - data.retention_seconds * 1000;
-  const end = data.generated_at_unix_ms;
-  const values = history.flatMap((point) =>
-    lines.map((line) => line.read(point)).filter(finiteMetric),
-  );
-  const peak = Math.max(0, ...values);
-  const maximum = niceCeiling(peak, unit === "%");
-  const x = (time: number) => left + ((time - start) / Math.max(1, end - start)) * (right - left);
-  const y = (value: number) =>
-    bottom - (Math.min(maximum, Math.max(0, value)) / maximum) * (bottom - top);
-  const selectedIndex = selectedAt === null ? -1 : nearestSample(history, selectedAt);
-  const selectedPoint = selectedIndex >= 0 ? (history[selectedIndex] ?? null) : null;
-  const selectedX = selectedPoint ? x(selectedPoint.at_unix_ms) : null;
-  const time = (value: number) =>
-    new Date(value).toLocaleTimeString(locale, {
-      hour: "2-digit",
-      minute: "2-digit",
-    });
-
-  const inspect = (clientX: number, rect: DOMRect) => {
-    if (!history.length) return;
-    const ratio = Math.max(
-      0,
-      Math.min(1, (clientX - rect.left - left) / Math.max(1, right - left)),
-    );
-    const target = start + ratio * (end - start);
-    const nearest = history[nearestSample(history, target)];
-    if (nearest) onInspect(nearest.at_unix_ms, true);
-  };
-
-  const stepSample = (delta: number) => {
-    if (!history.length) return;
-    const base = selectedIndex >= 0 ? selectedIndex : history.length - 1;
-    const nextIdx = Math.max(0, Math.min(history.length - 1, base + delta));
-    const point = history[nextIdx];
-    if (point) onInspect(point.at_unix_ms, true);
-  };
-
-  const tooltipOnLeft = selectedX !== null && selectedX > width * 0.56;
-
-  return (
-    <figure className="metric-trend">
-      <div className="metric-trend-heading">
-        <strong>{title}</strong>
-        <span>{unit}</span>
-      </div>
-      <div
-        ref={box}
-        className="metric-chart-stage"
-        tabIndex={history.length > 1 ? 0 : -1}
-        role="slider"
-        aria-label={`${title} · ${t("metrics.inspect")}`}
-        aria-valuemin={0}
-        aria-valuemax={Math.max(0, history.length - 1)}
-        aria-valuenow={selectedIndex >= 0 ? selectedIndex : Math.max(0, history.length - 1)}
-        onPointerLeave={onClearInspect}
-        onBlur={onClearInspect}
-        onKeyDown={(event) => {
-          if (event.key === "ArrowLeft") {
-            event.preventDefault();
-            stepSample(-1);
-          } else if (event.key === "ArrowRight") {
-            event.preventDefault();
-            stepSample(1);
-          } else if (event.key === "Home" && history[0]) {
-            event.preventDefault();
-            onInspect(history[0].at_unix_ms, true);
-          } else if (event.key === "End" && history.length) {
-            event.preventDefault();
-            const last = history[history.length - 1];
-            if (last) onInspect(last.at_unix_ms, true);
-          } else if (event.key === "Escape") {
-            onClearInspect();
-          }
-        }}
-      >
-        <svg
-          width="100%"
-          height="158"
-          viewBox={`0 0 ${width} 158`}
-          role="img"
-          aria-labelledby={id}
-          onPointerMove={(event) =>
-            inspect(event.clientX, event.currentTarget.getBoundingClientRect())
-          }
-        >
-          <title id={id}>
-            {title} · {t("metrics.history")}
-          </title>
-          {[0, 0.5, 1].map((fraction) => (
-            <g key={fraction}>
-              <line
-                className={`metric-grid-line${fraction === 0 ? " baseline" : ""}`}
-                x1={left}
-                x2={right}
-                y1={y(maximum * fraction)}
-                y2={y(maximum * fraction)}
-              />
-              <text
-                className="metric-axis"
-                x={left - 8}
-                y={y(maximum * fraction) + 3.5}
-                textAnchor="end"
-              >
-                {metricNumber(maximum * fraction, locale)}
-              </text>
-            </g>
-          ))}
-          {[0, 0.5, 1].map((fraction) => (
-            <text
-              key={fraction}
-              className="metric-axis"
-              x={left + (right - left) * fraction}
-              y="151"
-              textAnchor={fraction === 0 ? "start" : fraction === 1 ? "end" : "middle"}
-            >
-              {time(start + (end - start) * fraction)}
-            </text>
-          ))}
-          {lines.map((line, index) => (
-            <path
-              key={line.label}
-              className={`metric-line metric-series-${index}`}
-              strokeDasharray={line.dashed ? "4 4" : undefined}
-              d={chartPath(history, line.read, x, y, data.step_seconds * 2000)}
-            />
-          ))}
-          {selectedPoint && selectedX !== null && (
-            <>
-              <line className="metric-guide" x1={selectedX} x2={selectedX} y1={top} y2={bottom} />
-              {lines.map((line, index) => {
-                const value = line.read(selectedPoint);
-                if (!finiteMetric(value)) return null;
-                return (
-                  <circle
-                    key={`${line.label}-dot`}
-                    className={`metric-dot metric-series-${index}`}
-                    cx={selectedX}
-                    cy={y(value)}
-                    r={4}
-                  />
-                );
-              })}
-            </>
-          )}
-          {history.length < 2 && (
-            <text className="metric-axis" x={(left + right) / 2} y="76" textAnchor="middle">
-              {t("metrics.collecting")}
-            </text>
-          )}
-        </svg>
-        {activeChart && selectedPoint && selectedX !== null && (
-          <div
-            className="metric-tooltip"
-            style={
-              tooltipOnLeft
-                ? { right: `${Math.max(8, width - selectedX + 12)}px` }
-                : {
-                    left: `${Math.min(Math.max(left, selectedX + 12), Math.max(left, width - 165))}px`,
-                  }
-            }
-          >
-            <time dateTime={new Date(selectedPoint.at_unix_ms).toISOString()}>
-              {new Date(selectedPoint.at_unix_ms).toLocaleTimeString(locale)}
-            </time>
-            {lines.map((line, index) => (
-              <div className="metric-tooltip-row" key={line.label}>
-                <span>
-                  <i
-                    className={`metric-swatch metric-series-${index}${line.dashed ? " dashed" : ""}`}
-                  />
-                  {line.label}
-                </span>
-                <strong>
-                  {metricNumber(line.read(selectedPoint), locale)} {unit}
-                </strong>
-              </div>
-            ))}
-          </div>
-        )}
-      </div>
-      <figcaption>
-        {lines.map((line, index) => (
-          <span key={line.label}>
-            <i className={`metric-swatch metric-series-${index}${line.dashed ? " dashed" : ""}`} />
-            {line.label}
-            {selectedPoint ? ` ${metricNumber(line.read(selectedPoint), locale)} ${unit}` : ""}
-          </span>
-        ))}
-        {selectedPoint && (
-          <time dateTime={new Date(selectedPoint.at_unix_ms).toISOString()}>
-            {new Date(selectedPoint.at_unix_ms).toLocaleTimeString(locale)}
-          </time>
-        )}
-      </figcaption>
-    </figure>
-  );
-}
-
-function Value({
+function SummaryCard({
   label,
   value,
   sub,
-  detail,
-  title,
+  help,
   tone,
 }: {
   label: string;
   value: string;
   sub?: string;
-  detail?: string;
-  title?: string;
+  help?: string;
   tone?: "warning" | "negative";
 }) {
   const unit = value.match(/^(.*) (tok\/s|req\/s|ms|s)$/);
@@ -272,10 +26,9 @@ function Value({
     <div className="metric-summary">
       <div className="metric-label">
         <span title={label}>{label}</span>
-        {(title || detail) && (
+        {help && (
           <HelpTip subject={label}>
-            {title && <p>{title}</p>}
-            {detail && <p>{detail}</p>}
+            <p>{help}</p>
           </HelpTip>
         )}
       </div>
@@ -297,6 +50,22 @@ function Value({
   );
 }
 
+function engineHeadingKey(scope: ScopeMetrics | null) {
+  const vllm = scope?.pressure.vllm_nodes ?? 0;
+  const orinfer = scope?.pressure.orinfer_nodes ?? 0;
+  if (vllm > 0 && orinfer === 0) return "metrics.engineVllm" as const;
+  if (orinfer > 0 && vllm === 0) return "metrics.engineOrinfer" as const;
+  return "metrics.engineMixed" as const;
+}
+
+function preemptionLabelKey(scope: ScopeMetrics | null) {
+  const vllm = scope?.pressure.vllm_nodes ?? 0;
+  const orinfer = scope?.pressure.orinfer_nodes ?? 0;
+  if (orinfer > 0 && vllm === 0) return "metrics.deferrals" as const;
+  if (vllm > 0 && orinfer > 0) return "metrics.preemptionsMixed" as const;
+  return "metrics.preemptions" as const;
+}
+
 export function ObservabilityPanel({
   data,
   stale,
@@ -307,6 +76,10 @@ export function ObservabilityPanel({
   onModel,
   nodeId,
   nodeInstance,
+  onSelectNode,
+  standalone = false,
+  refreshing = false,
+  onRefresh,
 }: {
   data: Observability | null;
   stale: boolean;
@@ -317,24 +90,15 @@ export function ObservabilityPanel({
   onModel: (value: string) => void;
   nodeId?: string;
   nodeInstance?: number;
+  onSelectNode?: (nodeId: string) => void;
+  standalone?: boolean;
+  refreshing?: boolean;
+  onRefresh?: () => void;
 }) {
   const { t, locale } = useTranslation();
-  const inspectionKey = JSON.stringify([
-    data?.instance_id,
-    data?.selected?.kind,
-    data?.selected?.id,
-    data?.selected?.instance,
-  ]);
-  const [inspected, setInspected] = useState<{
-    key: string;
-    time: number;
-    chartId: string;
-  } | null>(null);
-  const inspection = inspected?.key === inspectionKey ? inspected.time : null;
-  const activeChartId = inspected?.key === inspectionKey ? inspected.chartId : null;
-  const setInspection = (chartId: string) => (time: number) =>
-    setInspected({ key: inspectionKey, time, chartId });
-  const clearInspection = () => setInspected(null);
+  const [breakdownQuantile, setBreakdownQuantile] = useState<"p95" | "p50">("p95");
+  const [tokenSource, setTokenSource] = useState<"gateway" | "engine">("gateway");
+  const [compareTab, setCompareTab] = useState<"models" | "nodes">("models");
 
   const matches =
     data?.selected &&
@@ -346,526 +110,1008 @@ export function ObservabilityPanel({
         ? data.selected.kind === "model" && data.selected.id === model
         : data.selected.kind === "fleet");
   const scope = matches ? data.selected : null;
-  const number = (value: number | null | undefined) => metricNumber(value, locale);
-  const ms = (value: number | null | undefined) =>
-    value == null ? "—" : `${number(value * 1000)} ms`;
-  const percent = (value: number | null | undefined) => metricPercent(value, locale);
-  const samples = (key: keyof ScopeMetrics["latency"]) =>
-    t("metrics.samples", { count: scope?.latency[key].samples ?? 0 });
-  const rate = (key: "input" | "output" | "incoming" | "completed", unit: string) =>
-    `${number(scope?.rates[key].smoothed)} ${unit}`;
-  const mean = (key: "input" | "output" | "incoming" | "completed") =>
-    `${t("metrics.minuteMean")} ${number(scope?.rates[key].mean_60s)}`;
+  const points = data && matches ? data.history : [];
+  const windowSeconds = data?.window_seconds ?? window;
+  const stepSeconds = data?.step_seconds ?? 5;
+  const endUnixMs = data?.generated_at_unix_ms ?? Date.now();
+  const scopeKey = JSON.stringify([
+    data?.instance_id,
+    scope?.kind,
+    scope?.id,
+    scope?.instance,
+    windowSeconds,
+  ]);
+
+  const num = (value: number | null | undefined) => metricNumber(value, locale);
+  const pct = (value: number | null | undefined) => metricPercent(value, locale);
+  const dur = (value: number | null | undefined) => metricDuration(value, locale);
+
+  const hasEngine = (scope?.engine.expected_nodes ?? 0) > 0;
+  const effectiveTokenSource = hasEngine ? tokenSource : "gateway";
+
+  const outputRate = scope?.window_rates.output ?? scope?.rates.output.smoothed ?? null;
+  const inputRate = scope?.window_rates.input ?? scope?.rates.input.smoothed ?? null;
+  const completedRate = scope?.window_rates.completed ?? scope?.rates.completed.smoothed ?? null;
+  const incomingRate = scope?.window_rates.incoming ?? scope?.rates.incoming.smoothed ?? null;
 
   const failureRatio = scope?.failure_ratio ?? 0;
   const failureTone =
     failureRatio >= 0.05 ? "negative" : failureRatio >= 0.01 ? "warning" : undefined;
 
-  return (
-    <section className="dashboard-panel observability-panel" aria-label={t("metrics.title")}>
-      <div className="panel-header">
-        <div className="panel-header-title">
-          <h2>
-            {t("metrics.title")}
-            {nodeId ? ` · ${nodeId}` : model ? ` · ${model}` : ""}
-          </h2>
-        </div>
-        <div className="observability-controls">
-          {!nodeId && (
-            <Select
-              size="xs"
-              aria-label={t("metrics.model")}
-              data={[
-                { value: "", label: t("metrics.allModels") },
-                ...(data?.models ?? []).map((item) => ({ value: item.id, label: item.id })),
-              ]}
-              value={model}
-              onChange={(value) => onModel(value ?? "")}
-              allowDeselect={false}
-              searchable={(data?.models.length ?? 0) > 6}
-            />
+  const totalCompleted =
+    (scope?.window.success ?? 0) +
+    (scope?.window.failed ?? 0) +
+    (scope?.window.cancelled ?? 0) +
+    (scope?.window.unknown ?? 0);
+  const retriedRatio =
+    totalCompleted > 0 && scope ? scope.window.retried_requests / totalCompleted : null;
+
+  const stageValue = (key: "ingress" | "queue" | "tokenization" | "upstream_ttft") => {
+    const dist = scope?.latency[key];
+    return breakdownQuantile === "p95" ? (dist?.p95 ?? null) : (dist?.p50 ?? null);
+  };
+
+  const ingressStage = stageValue("ingress");
+  const queueStage = stageValue("queue");
+  const tokenizeStage = stageValue("tokenization");
+  const upstreamStage = stageValue("upstream_ttft");
+
+  const breakdownSegments = [
+    {
+      key: "ingress",
+      label: t("metrics.latency.ingress"),
+      value: finiteMetric(ingressStage) ? ingressStage * 1000 : 0,
+      display: dur(ingressStage),
+      color: "slate" as const,
+    },
+    {
+      key: "queue",
+      label: t("metrics.latency.queue"),
+      value: finiteMetric(queueStage) ? queueStage * 1000 : 0,
+      display: dur(queueStage),
+      color: "amber" as const,
+    },
+    {
+      key: "tokenization",
+      label: t("metrics.latency.tokenization"),
+      value: finiteMetric(tokenizeStage) ? tokenizeStage * 1000 : 0,
+      display: dur(tokenizeStage),
+      color: "green" as const,
+    },
+    {
+      key: "upstream_ttft",
+      label: t("metrics.latency.upstream_ttft"),
+      value: finiteMetric(upstreamStage) ? upstreamStage * 1000 : 0,
+      display: dur(upstreamStage),
+      color: "blue" as const,
+    },
+  ];
+
+  const outcomeSegments = [
+    {
+      key: "success",
+      label: t("metrics.success"),
+      value: scope?.window.success ?? 0,
+      display: num(scope?.window.success ?? 0),
+      color: "green" as const,
+    },
+    {
+      key: "failed",
+      label: t("metrics.failed"),
+      value: scope?.window.failed ?? 0,
+      display: num(scope?.window.failed ?? 0),
+      color: "red" as const,
+    },
+    {
+      key: "cancelled",
+      label: t("metrics.cancelled"),
+      value: scope?.window.cancelled ?? 0,
+      display: num(scope?.window.cancelled ?? 0),
+      color: "slate" as const,
+    },
+    {
+      key: "unknown",
+      label: t("metrics.unknown"),
+      value: scope?.window.unknown ?? 0,
+      display: num(scope?.window.unknown ?? 0),
+      color: "amber" as const,
+    },
+  ];
+
+  const failureSegments = [
+    {
+      key: "client",
+      label: t("metrics.failedClient"),
+      value: scope?.window.failed_client ?? 0,
+      display: num(scope?.window.failed_client ?? 0),
+      color: "slate" as const,
+    },
+    {
+      key: "overloaded",
+      label: t("metrics.failedOverloaded"),
+      value: scope?.window.failed_overloaded ?? 0,
+      display: num(scope?.window.failed_overloaded ?? 0),
+      color: "amber" as const,
+    },
+    {
+      key: "upstream",
+      label: t("metrics.failedUpstream"),
+      value: scope?.window.failed_upstream ?? 0,
+      display: num(scope?.window.failed_upstream ?? 0),
+      color: "red" as const,
+    },
+  ];
+
+  const routingSegments = [
+    {
+      key: "exact",
+      label: t("metrics.routeExact"),
+      value: scope?.window.route_exact ?? 0,
+      display: num(scope?.window.route_exact ?? 0),
+      color: "green" as const,
+    },
+    {
+      key: "approx",
+      label: t("metrics.routeApprox"),
+      value: scope?.window.route_approximate ?? 0,
+      display: num(scope?.window.route_approximate ?? 0),
+      color: "amber" as const,
+    },
+    {
+      key: "none",
+      label: t("metrics.routeNone"),
+      value: scope?.window.route_none ?? 0,
+      display: num(scope?.window.route_none ?? 0),
+      color: "slate" as const,
+    },
+  ];
+
+  const controls = (
+    <div className="observability-controls">
+      {!nodeId && (
+        <Select
+          size="xs"
+          aria-label={t("metrics.model")}
+          data={[
+            { value: "", label: t("metrics.allModels") },
+            ...(data?.models ?? []).map((item) => ({ value: item.id, label: item.id })),
+          ]}
+          value={model}
+          onChange={(value) => onModel(value ?? "")}
+          allowDeselect={false}
+          searchable={(data?.models.length ?? 0) > 6}
+        />
+      )}
+      <SegmentedControl
+        size="xs"
+        radius="sm"
+        aria-label={t("metrics.window")}
+        value={String(window)}
+        onChange={(value) => onWindow(Number(value))}
+        data={[
+          { value: "60", label: t("metrics.window1Short") },
+          { value: "300", label: t("metrics.window5Short") },
+          { value: "900", label: t("metrics.window15Short") },
+          { value: "3600", label: t("metrics.window60Short") },
+        ]}
+      />
+      <HelpTip subject={t("metrics.definitions")}>
+        <p>{t("metrics.scopeHint")}</p>
+        <p>{t("metrics.semantics")}</p>
+      </HelpTip>
+      {standalone && onRefresh && (
+        <Button
+          variant="default"
+          size="compact-xs"
+          leftSection={<RefreshCw className={refreshing ? "spin" : ""} size={12} />}
+          disabled={refreshing}
+          onClick={onRefresh}
+        >
+          {t("common.refresh")}
+        </Button>
+      )}
+    </div>
+  );
+
+  const headingText = `${t("metrics.title")}${nodeId ? ` · ${nodeId}` : model ? ` · ${model}` : ""}`;
+
+  const body = (
+    <div
+      className={`observability-body${standalone ? " standalone" : ""}${loading ? " refreshing" : ""}`}
+    >
+      {(stale || (data?.limited_events ?? 0) > 0 || scope?.retired) && (
+        <div className="observability-alerts">
+          {stale && (
+            <Alert color="yellow" role="status">
+              {t("metrics.stale")}
+            </Alert>
           )}
-          <SegmentedControl
-            size="xs"
-            radius="sm"
-            aria-label={t("metrics.window")}
-            value={String(window)}
-            onChange={(value) => onWindow(Number(value))}
-            data={[
-              { value: "60", label: t("metrics.window1Short") },
-              { value: "300", label: t("metrics.window5Short") },
-              { value: "900", label: t("metrics.window15Short") },
-            ]}
-          />
+          {(data?.limited_events ?? 0) > 0 && (
+            <Alert color="yellow">
+              {t("metrics.limited", { count: data?.scope_limit_per_kind })}
+            </Alert>
+          )}
+          {scope?.retired && <Alert color="yellow">{t("metrics.retired")}</Alert>}
         </div>
+      )}
+
+      <div className="observability-summary">
+        <SummaryCard
+          label={t("metrics.output")}
+          value={`${num(outputRate)} tok/s`}
+          sub={`${t("metrics.input")} ${num(inputRate)} tok/s`}
+          help={t("metrics.usageHint")}
+        />
+        <SummaryCard
+          label={t("metrics.completed")}
+          value={`${num(completedRate)} req/s`}
+          sub={`${t("metrics.incoming")} ${num(incomingRate)} req/s · ${num(totalCompleted)}`}
+        />
+        <SummaryCard
+          label={t("metrics.ttft95")}
+          value={dur(scope?.latency.ttft.p95)}
+          sub={`P50 ${dur(scope?.latency.ttft.p50)} · P99 ${dur(scope?.latency.ttft.p99)}`}
+          help={t("metrics.ttftHint")}
+        />
+        <SummaryCard
+          label={t("metrics.singleSpeed")}
+          value={`${num(scope?.latency.generation_rate.p50)} tok/s`}
+          sub={`TPOT P50 ${dur(scope?.latency.tpot.p50)} · P95 ${dur(scope?.latency.tpot.p95)}`}
+          help={t("metrics.speedHint")}
+        />
+        <SummaryCard
+          label={t("metrics.failure")}
+          value={pct(scope?.failure_ratio)}
+          sub={`${t("metrics.failedCount", { count: scope?.window.failed ?? 0 })} · ${t("metrics.retries")} ${num(scope?.window.retries ?? 0)}`}
+          tone={failureTone}
+        />
+        <SummaryCard
+          label={t("metrics.active")}
+          value={
+            scope?.pressure.capacity
+              ? `${num(scope.pressure.active)} / ${num(scope.pressure.capacity)}`
+              : num(scope?.pressure.active)
+          }
+          sub={
+            hasEngine
+              ? `KV ${pct(scope?.pressure.kv_usage)} · ${t("metrics.queued")} ${num(scope?.pressure.queued)}`
+              : `${t("metrics.queued")} ${num(scope?.pressure.queued)}`
+          }
+        />
       </div>
 
-      <div className={`observability-body${loading ? " refreshing" : ""}`}>
-        {(stale || (data?.limited_events ?? 0) > 0 || scope?.retired) && (
-          <div className="observability-alerts">
-            {stale && (
-              <Alert color="yellow" role="status">
-                {t("metrics.stale")}
-              </Alert>
-            )}
-            {(data?.limited_events ?? 0) > 0 && (
-              <Alert color="yellow">
-                {t("metrics.limited", { count: data?.scope_limit_per_kind })}
-              </Alert>
-            )}
-            {scope?.retired && <Alert color="yellow">{t("metrics.retired")}</Alert>}
-          </div>
-        )}
-
-        <div className="observability-summary">
-          <Value
-            label={t("metrics.output")}
-            value={rate("output", "tok/s")}
-            sub={mean("output")}
-            detail={mean("output")}
-            title={t("metrics.usageHint")}
-          />
-          <Value
-            label={t("metrics.completed")}
-            value={rate("completed", "req/s")}
-            sub={mean("completed")}
-            detail={mean("completed")}
-          />
-          <Value
-            label={t("metrics.ttft95")}
-            value={ms(scope?.latency.ttft.p95)}
-            sub={`P50 ${ms(scope?.latency.ttft.p50)} · ${samples("ttft")}`}
-            detail={samples("ttft")}
-            title={t("metrics.ttftHint")}
-          />
-          <Value
-            label={t("metrics.failure")}
-            value={percent(scope?.failure_ratio)}
-            sub={t("metrics.failedCount", { count: scope?.window.failed ?? 0 })}
-            detail={t("metrics.failedCount", { count: scope?.window.failed ?? 0 })}
-            tone={failureTone}
-          />
-          <Value
-            label={t("metrics.active")}
-            value={number(scope?.pressure.active)}
-            sub={
-              scope?.pressure.capacity
-                ? `${t("metrics.capacity")} ${number(scope.pressure.capacity)}`
-                : undefined
-            }
-            detail={
-              scope?.pressure.capacity
-                ? `${t("metrics.capacity")} ${number(scope.pressure.capacity)}`
-                : undefined
-            }
-          />
-          <Value
-            label={t("metrics.queue95")}
-            value={ms(scope?.latency.queue.p95)}
-            sub={`P50 ${ms(scope?.latency.queue.p50)} · ${samples("queue")}`}
-            detail={samples("queue")}
-          />
-        </div>
-
-        {scope && scope.latency.ttft.samples < 20 && (
-          <div className="metrics-sample-warning" role="status" title={t("metrics.lowSamples")}>
-            <Badge color="yellow" variant="light" size="sm">
-              {t("metrics.sampleWarning")}
-            </Badge>
-            <HelpTip subject={t("metrics.sampleWarning")}>{t("metrics.lowSamples")}</HelpTip>
-          </div>
-        )}
-
-        {data && matches && (
-          <>
-            <div className="metrics-section-header">
-              <span className="metrics-section-label">{t("metrics.trendTitle")}</span>
-              <span className="metrics-section-hint">{t("metrics.hoverHint")}</span>
-            </div>
-            <div className="metric-trends">
-              <Trend
-                title={t("metrics.output")}
-                unit="tok/s"
-                data={data}
-                selectedAt={inspection}
-                activeChart={activeChartId === "output"}
-                onInspect={setInspection("output")}
-                onClearInspect={clearInspection}
-                lines={[
-                  {
-                    label: t("metrics.peakLabel"),
-                    read: (point) => point.peaks.output,
-                    dashed: true,
-                  },
-                  { label: t("metrics.smoothLabel"), read: (point) => point.rates.output.smoothed },
-                ]}
-              />
-              <Trend
-                title={t("metrics.requests")}
-                unit="req/s"
-                data={data}
-                selectedAt={inspection}
-                activeChart={activeChartId === "requests"}
-                onInspect={setInspection("requests")}
-                onClearInspect={clearInspection}
-                lines={[
-                  { label: t("metrics.incoming"), read: (point) => point.rates.incoming.smoothed },
-                  {
-                    label: t("metrics.completed"),
-                    read: (point) => point.rates.completed.smoothed,
-                  },
-                ]}
-              />
-              <Trend
-                title={t("metrics.latencyTrend")}
-                unit="ms"
-                data={data}
-                selectedAt={inspection}
-                activeChart={activeChartId === "latency"}
-                onInspect={setInspection("latency")}
-                onClearInspect={clearInspection}
-                lines={[
-                  {
-                    label: t("metrics.ttft95"),
-                    read: (point) => (point.ttft_p95 === null ? null : point.ttft_p95 * 1000),
-                  },
-                  {
-                    label: t("metrics.queue95"),
-                    read: (point) => (point.queue_p95 === null ? null : point.queue_p95 * 1000),
-                  },
-                ]}
-              />
-              <Trend
-                title={t("metrics.pressure")}
-                unit={t("metrics.requestsUnit")}
-                data={data}
-                selectedAt={inspection}
-                activeChart={activeChartId === "pressure"}
-                onInspect={setInspection("pressure")}
-                onClearInspect={clearInspection}
-                lines={[
-                  { label: t("metrics.active"), read: (point) => point.peaks.active },
-                  {
-                    label: t("metrics.queued"),
-                    read: (point) =>
-                      scope?.kind === "model"
-                        ? null
-                        : scope?.kind === "node"
-                          ? point.peaks.waiting
-                          : point.peaks.queued,
-                  },
-                ]}
-              />
-            </div>
-          </>
-        )}
-
-        <details className="metrics-details">
-          <summary>
-            <span className="summary-lead">
-              <ChevronRight size={15} className="summary-chevron" />
-              {t("metrics.experience")}
-            </span>
-            {scope && (
-              <span className="summary-chips">
-                <span className="summary-chip">TPOT {ms(scope.latency.tpot.p95)}</span>
-                <span className="summary-chip">
-                  {t("metrics.success")} {percent(scope.success_ratio)}
-                </span>
-                {scope.cache_hit_ratio != null && (
-                  <span className="summary-chip">Cache {percent(scope.cache_hit_ratio)}</span>
-                )}
-              </span>
-            )}
-          </summary>
-          <div className="observability-extra">
-            {(["ttft", "upstream_ttft", "duration", "ingress", "queue", "tpot"] as const).map(
-              (key) => (
-                <Value
-                  key={key}
-                  label={t(`metrics.latency.${key}`)}
-                  value={ms(scope?.latency[key].p95)}
-                  sub={`P50 ${ms(scope?.latency[key].p50)} · ${samples(key)}`}
-                  detail={`P50 ${ms(scope?.latency[key].p50)} · ${samples(key)}`}
-                />
-              ),
-            )}
-            <Value
-              label={t("metrics.singleSpeed")}
-              value={`${number(scope?.latency.generation_rate.p50)} tok/s`}
-              sub={t("metrics.speedSources", {
-                reported: scope?.window.tpot_reported ?? 0,
-                estimated: scope?.window.tpot_estimated ?? 0,
-              })}
-              detail={t("metrics.speedSources", {
-                reported: scope?.window.tpot_reported ?? 0,
-                estimated: scope?.window.tpot_estimated ?? 0,
-              })}
-              title={t("metrics.speedHint")}
-            />
-            <Value
-              label={t("metrics.input")}
-              value={rate("input", "tok/s")}
-              sub={mean("input")}
-              detail={mean("input")}
-            />
-            <Value
-              label={t("metrics.incoming")}
-              value={rate("incoming", "req/s")}
-              sub={mean("incoming")}
-              detail={mean("incoming")}
-            />
-            <Value
-              label={t("metrics.cancelled")}
-              value={percent(scope?.cancellation_ratio)}
-              sub={number(scope?.window.cancelled)}
-              detail={number(scope?.window.cancelled)}
-            />
-            <Value
-              label={t("metrics.unknown")}
-              value={percent(scope?.unknown_ratio)}
-              sub={number(scope?.window.unknown)}
-              detail={number(scope?.window.unknown)}
-            />
-            <Value
-              label={t("metrics.success")}
-              value={percent(scope?.success_ratio)}
-              sub={number(scope?.window.success)}
-              detail={number(scope?.window.success)}
-            />
-            <Value
-              label={t("metrics.retries")}
-              value={number(scope?.window.retries)}
-              sub={percent(
-                scope &&
-                  scope.window.success +
-                    scope.window.failed +
-                    scope.window.cancelled +
-                    scope.window.unknown >
-                    0
-                  ? scope.window.retried_requests /
-                      (scope.window.success +
-                        scope.window.failed +
-                        scope.window.cancelled +
-                        scope.window.unknown)
-                  : null,
-              )}
-            />
-            <Value
-              label={scope?.kind === "model" ? t("metrics.activePeak") : t("metrics.windowPeaks")}
-              value={
-                scope?.kind === "model"
-                  ? number(scope.peaks.active)
-                  : `${number(scope?.peaks.active)} / ${number(scope?.kind === "node" ? scope.peaks.waiting : scope?.peaks.queued)}`
-              }
-              detail={t("metrics.peakHint")}
-            />
-            <Value
-              label={t("metrics.cache")}
-              value={percent(scope?.cache_hit_ratio)}
-              sub={t("metrics.samples", { count: scope?.window.cache_samples ?? 0 })}
-              detail={t("metrics.samples", { count: scope?.window.cache_samples ?? 0 })}
-            />
-            <Value
-              label={t("metrics.routing")}
-              value={`${number(scope?.window.route_exact)} / ${number(scope?.window.route_approximate)}`}
-              detail={t("metrics.routingHint")}
-            />
-            {scope?.kind !== "model" && (
-              <Value
-                label={t("metrics.upstreamActive")}
-                value={`${number(scope?.pressure.upstream_active)} / ${number(scope?.pressure.capacity)}`}
-              />
-            )}
-            {scope?.kind === "fleet" && (
-              <>
-                <Value
-                  label={t("metrics.queued")}
-                  value={number(scope?.pressure.queued)}
-                  sub={`${t("metrics.admissionWaiters")} ${number(scope?.pressure.admission_waiters)}`}
-                />
-                <Value
-                  label={t("metrics.buffer")}
-                  value={scope ? formatBytes(scope.pressure.buffer_bytes) : "—"}
-                  sub={`${t("metrics.bufferWaiters")} ${number(scope?.pressure.buffer_waiters)}`}
-                />
-              </>
-            )}
-            <Value
-              label={t("metrics.telemetryAge")}
-              value={
-                scope?.pressure.telemetry_age_ms == null
-                  ? "—"
-                  : `${number(scope.pressure.telemetry_age_ms / 1000)} s`
-              }
-            />
-          </div>
-        </details>
-
-        {scope && scope.engine.expected_nodes > 0 && (
-          <details className="metrics-details">
-            <summary>
-              <span className="summary-lead">
-                <ChevronRight size={15} className="summary-chevron" />
-                {t("metrics.engineDetails")}
-              </span>
-              <span className="summary-chips">
-                <span className="summary-chip">KV {percent(scope.pressure.kv_usage)}</span>
-                <span className="summary-chip">
-                  {number(scope.pressure.running)} / {number(scope.pressure.waiting)}
-                </span>
-              </span>
-            </summary>
-            <div className="engine-summary">
-              <div className="section-title">
-                <h3>{t("metrics.engine")}</h3>
-                <HelpTip subject={t("metrics.engine")}>{t("metrics.engineHint")}</HelpTip>
-              </div>
-              <div className="observability-extra">
-                <Value
-                  label={t("metrics.input")}
-                  value={`${number(scope.engine.input.smoothed)} tok/s`}
-                  sub={`${t("metrics.reporting")} ${scope.engine.input_nodes}/${scope.engine.expected_nodes}`}
-                />
-                <Value
-                  label={t("metrics.output")}
-                  value={`${number(scope.engine.output.smoothed)} tok/s`}
-                  sub={`${t("metrics.reporting")} ${scope.engine.output_nodes}/${scope.engine.expected_nodes}`}
-                />
-                <Value
-                  label={t("metrics.completed")}
-                  value={`${number(scope.engine.requests.smoothed)} req/s`}
-                  sub={`${t("metrics.reporting")} ${scope.engine.request_nodes}/${scope.engine.expected_nodes}`}
-                />
-              </div>
-            </div>
-            {data && matches && (
-              <div className="metric-trends">
-                <Trend
-                  title={t("metrics.engineThroughput")}
-                  unit="tok/s"
-                  data={data}
-                  selectedAt={inspection}
-                  activeChart={activeChartId === "engine-throughput"}
-                  onInspect={setInspection("engine-throughput")}
-                  onClearInspect={clearInspection}
-                  lines={[
-                    { label: t("metrics.input"), read: (point) => point.engine.input.smoothed },
-                    { label: t("metrics.output"), read: (point) => point.engine.output.smoothed },
-                  ]}
-                />
-                <Trend
-                  title={t("metrics.kv")}
-                  unit="%"
-                  data={data}
-                  selectedAt={inspection}
-                  activeChart={activeChartId === "engine-kv"}
-                  onInspect={setInspection("engine-kv")}
-                  onClearInspect={clearInspection}
-                  lines={[
-                    {
-                      label: t("metrics.kv"),
-                      read: (point) =>
-                        point.peaks.kv_usage === null ? null : point.peaks.kv_usage * 100,
-                    },
-                  ]}
-                />
-              </div>
-            )}
-            <div className="observability-extra">
-              <Value
-                label={t("metrics.cacheMinute")}
-                value={percent(scope.engine.cache_hit_ratio)}
-              />
-              <Value
-                label={t("metrics.preemptions")}
-                value={number(scope.engine.preemptions_per_minute)}
-              />
-              <Value label={t("metrics.kv")} value={percent(scope.pressure.kv_usage)} />
-              <Value
-                label={t("metrics.engineDemand")}
-                value={`${number(scope.pressure.running)} / ${number(scope.pressure.waiting)}`}
-              />
-              <Value label={t("metrics.resets")} value={number(scope.engine.resets)} />
-            </div>
-          </details>
-        )}
-
-        {!nodeId && (data?.models.length ?? 0) > 0 && (
-          <details className="metrics-details" open>
-            <summary>
-              <span className="summary-lead">
-                <ChevronRight size={15} className="summary-chevron" />
-                {t("metrics.models")}
-              </span>
-              <span className="summary-chips">
-                <span className="summary-chip">{data?.models.length ?? 0}</span>
-              </span>
-            </summary>
-            <Table.ScrollContainer minWidth={560} mt="xs">
-              <Table highlightOnHover>
-                <Table.Thead>
-                  <Table.Tr>
-                    <Table.Th>{t("metrics.model")}</Table.Th>
-                    <Table.Th>{t("metrics.incoming")}</Table.Th>
-                    <Table.Th>{t("metrics.output")}</Table.Th>
-                    <Table.Th>{t("metrics.ttft95")}</Table.Th>
-                    <Table.Th>{t("metrics.failure")}</Table.Th>
-                    <Table.Th>{t("metrics.usageCoverage")}</Table.Th>
-                  </Table.Tr>
-                </Table.Thead>
-                <Table.Tbody>
-                  {data?.models.map((item) => (
-                    <Table.Tr key={item.id}>
-                      <Table.Td>
-                        <button
-                          type="button"
-                          className="metrics-model-link"
-                          onClick={() => onModel(item.id)}
-                        >
-                          {item.id}
-                        </button>
-                      </Table.Td>
-                      <Table.Td className="tabular">
-                        {number(item.rates.incoming.smoothed)}
-                      </Table.Td>
-                      <Table.Td className="tabular">{number(item.rates.output.smoothed)}</Table.Td>
-                      <Table.Td className="tabular">{ms(item.latency.ttft.p95)}</Table.Td>
-                      <Table.Td className="tabular">{percent(item.failure_ratio)}</Table.Td>
-                      <Table.Td className="tabular">{percent(item.usage_coverage)}</Table.Td>
-                    </Table.Tr>
-                  ))}
-                </Table.Tbody>
-              </Table>
-            </Table.ScrollContainer>
-          </details>
-        )}
-
-        <details className="metrics-details metrics-definitions">
-          <summary>
-            <span className="summary-lead">
-              <ChevronRight size={15} className="summary-chevron" />
-              {t("metrics.definitions")}
-            </span>
-          </summary>
-          <p className="metrics-note">{t("metrics.scopeHint")}</p>
-          <div className="metrics-quality" role="status">
-            <Badge variant="light">{t("metrics.smoothed")}</Badge>
-            <span>{t("metrics.covered", { seconds: number(scope?.observed_seconds) })}</span>
-            <span>
-              {t("metrics.usageCoverage")} {percent(scope?.usage_coverage)}
-            </span>
+      <div className="metrics-meta-bar">
+        <div className="metrics-meta-chips">
+          <span>{t("metrics.covered", { seconds: num(scope?.observed_seconds) })}</span>
+          <span>
+            {t("metrics.usageCoverage")} {pct(scope?.usage_coverage)}
+          </span>
+          {hasEngine && (
             <span>
               {t("metrics.telemetryCoverage")} {scope?.pressure.fresh_nodes ?? 0}/
               {scope?.pressure.provider_nodes ?? 0}
             </span>
-            {(scope?.latency.ttft.samples ?? 0) < 20 && <span>{t("metrics.lowSamples")}</span>}
-          </div>
-          <p className="metrics-note">{t("metrics.history")}</p>
-          <p className="metrics-note">{t("metrics.rawPeak")}</p>
-          <p className="metrics-note">{t("metrics.semantics")}</p>
-        </details>
+          )}
+          {scope && scope.latency.ttft.samples < 20 && (
+            <Badge color="yellow" variant="light" size="xs" title={t("metrics.lowSamples")}>
+              {t("metrics.sampleWarning")} ({scope.latency.ttft.samples})
+            </Badge>
+          )}
+        </div>
+        <span className="metrics-section-hint">{t("metrics.hoverHint")}</span>
       </div>
+
+      <SyncedChartGroup scopeKey={scopeKey}>
+        {/* Group 1: Latency & Generation Speed */}
+        <div className="metrics-section-group">
+          <div className="metrics-section-header">
+            <span className="metrics-section-label">{t("metrics.group.latency")}</span>
+          </div>
+          <div className="metric-trends">
+            <TimeSeriesChart
+              chartId="ttft"
+              title={t("metrics.ttftTrend")}
+              unit="ms"
+              points={points}
+              windowSeconds={windowSeconds}
+              stepSeconds={stepSeconds}
+              endUnixMs={endUnixMs}
+              band={{
+                low: (pt) => (pt.latency.ttft_p50 === null ? null : pt.latency.ttft_p50 * 1000),
+                high: (pt) => (pt.latency.ttft_p95 === null ? null : pt.latency.ttft_p95 * 1000),
+                color: "blue",
+              }}
+              lines={[
+                {
+                  key: "p50",
+                  label: "P50",
+                  color: "green",
+                  read: (pt) => (pt.latency.ttft_p50 === null ? null : pt.latency.ttft_p50 * 1000),
+                },
+                {
+                  key: "p95",
+                  label: "P95",
+                  color: "blue",
+                  emphasis: true,
+                  read: (pt) => (pt.latency.ttft_p95 === null ? null : pt.latency.ttft_p95 * 1000),
+                },
+                {
+                  key: "p99",
+                  label: "P99",
+                  color: "amber",
+                  dashed: true,
+                  read: (pt) => (pt.latency.ttft_p99 === null ? null : pt.latency.ttft_p99 * 1000),
+                },
+              ]}
+            />
+            <TimeSeriesChart
+              chartId="tpot"
+              title={t("metrics.tpotTrend")}
+              subtitle={t("metrics.speedSources", {
+                reported: scope?.window.tpot_reported ?? 0,
+                estimated: scope?.window.tpot_estimated ?? 0,
+              })}
+              unit="ms"
+              points={points}
+              windowSeconds={windowSeconds}
+              stepSeconds={stepSeconds}
+              endUnixMs={endUnixMs}
+              lines={[
+                {
+                  key: "tpot-p50",
+                  label: "P50",
+                  color: "green",
+                  read: (pt) => (pt.latency.tpot_p50 === null ? null : pt.latency.tpot_p50 * 1000),
+                },
+                {
+                  key: "tpot-p95",
+                  label: "P95",
+                  color: "blue",
+                  emphasis: true,
+                  read: (pt) => (pt.latency.tpot_p95 === null ? null : pt.latency.tpot_p95 * 1000),
+                },
+              ]}
+            />
+          </div>
+
+          <div className="metrics-breakdown-card">
+            <StackedBreakdownBar
+              title={t("metrics.breakdownTitle")}
+              totalLabel={dur(
+                breakdownQuantile === "p95" ? scope?.latency.ttft.p95 : scope?.latency.ttft.p50,
+              )}
+              segments={breakdownSegments}
+              emptyLabel={t("metrics.noDataInWindow")}
+              headerRight={
+                <SegmentedControl
+                  size="xs"
+                  radius="sm"
+                  value={breakdownQuantile}
+                  onChange={(value) => setBreakdownQuantile(value === "p50" ? "p50" : "p95")}
+                  data={[
+                    { value: "p95", label: "P95" },
+                    { value: "p50", label: "P50" },
+                  ]}
+                />
+              }
+            />
+            <div className="percentile-table-wrap">
+              <strong>{t("metrics.breakdownDuration")}</strong>
+              <table className="percentile-table">
+                <thead>
+                  <tr>
+                    <th />
+                    <th>P50</th>
+                    <th>P95</th>
+                    <th>P99</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {(["ttft", "upstream_ttft", "queue", "duration"] as const).map((key) => (
+                    <tr key={key}>
+                      <td>{t(`metrics.latency.${key}`)}</td>
+                      <td>{dur(scope?.latency[key].p50)}</td>
+                      <td>{dur(scope?.latency[key].p95)}</td>
+                      <td>{dur(scope?.latency[key].p99)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        {/* Group 2: Traffic, Tokens & Reliability */}
+        <div className="metrics-section-group">
+          <div className="metrics-section-header">
+            <span className="metrics-section-label">{t("metrics.group.traffic")}</span>
+          </div>
+          <div className="metric-trends">
+            <ComboBarLineChart
+              chartId="requests"
+              title={t("metrics.requests")}
+              lineUnit="req/s"
+              barUnit={t("metrics.eventsUnit")}
+              points={points}
+              windowSeconds={windowSeconds}
+              stepSeconds={stepSeconds}
+              endUnixMs={endUnixMs}
+              lines={[
+                {
+                  key: "incoming",
+                  label: t("metrics.incoming"),
+                  color: "blue",
+                  read: (pt) => pt.rates.incoming.smoothed,
+                },
+                {
+                  key: "completed",
+                  label: t("metrics.completed"),
+                  color: "green",
+                  emphasis: true,
+                  read: (pt) => pt.rates.completed.smoothed,
+                },
+              ]}
+              bars={[
+                {
+                  key: "failed",
+                  label: t("metrics.failed"),
+                  color: "red",
+                  read: (pt) => pt.events.failed,
+                },
+                {
+                  key: "cancelled",
+                  label: t("metrics.cancelled"),
+                  color: "slate",
+                  read: (pt) => pt.events.cancelled,
+                },
+                {
+                  key: "retries",
+                  label: t("metrics.retries"),
+                  color: "amber",
+                  read: (pt) => pt.events.retries,
+                },
+              ]}
+            />
+            <TimeSeriesChart
+              chartId="tokens"
+              title={t("metrics.tokenThroughput")}
+              unit="tok/s"
+              points={points}
+              windowSeconds={windowSeconds}
+              stepSeconds={stepSeconds}
+              endUnixMs={endUnixMs}
+              headerRight={
+                hasEngine ? (
+                  <SegmentedControl
+                    size="xs"
+                    radius="sm"
+                    value={effectiveTokenSource}
+                    onChange={(value) => setTokenSource(value === "engine" ? "engine" : "gateway")}
+                    data={[
+                      { value: "gateway", label: t("metrics.sourceGateway") },
+                      { value: "engine", label: t("metrics.sourceEngine") },
+                    ]}
+                  />
+                ) : undefined
+              }
+              lines={[
+                {
+                  key: "output",
+                  label: t("metrics.output"),
+                  color: "blue",
+                  emphasis: true,
+                  read: (pt) =>
+                    effectiveTokenSource === "engine"
+                      ? pt.engine.output.smoothed
+                      : pt.rates.output.smoothed,
+                },
+                {
+                  key: "input",
+                  label: t("metrics.input"),
+                  color: "green",
+                  read: (pt) =>
+                    effectiveTokenSource === "engine"
+                      ? pt.engine.input.smoothed
+                      : pt.rates.input.smoothed,
+                },
+              ]}
+            />
+          </div>
+
+          <div className="metrics-breakdown-card equal">
+            <StackedBreakdownBar
+              title={t("metrics.outcomesTitle")}
+              totalLabel={`${num(totalCompleted)} ${t("metrics.requestsUnit")}`}
+              segments={outcomeSegments}
+              emptyLabel={t("metrics.noDataInWindow")}
+              headerRight={
+                retriedRatio !== null && (scope?.window.retries ?? 0) > 0 ? (
+                  <span className="breakdown-total">
+                    {t("metrics.retriedRatio", { ratio: pct(retriedRatio) })}
+                  </span>
+                ) : undefined
+              }
+            />
+            <StackedBreakdownBar
+              title={t("metrics.failureCausesTitle")}
+              totalLabel={t("metrics.failedCount", { count: scope?.window.failed ?? 0 })}
+              segments={failureSegments}
+              emptyLabel={t("metrics.noFailuresInWindow")}
+            />
+          </div>
+        </div>
+
+        {/* Group 3: Prefix Cache & Routing */}
+        <div className="metrics-section-group">
+          <div className="metrics-section-header">
+            <span className="metrics-section-label">{t("metrics.group.cache")}</span>
+          </div>
+          <div className="metric-trends">
+            <TimeSeriesChart
+              chartId="cache"
+              title={t("metrics.cacheTrend")}
+              unit="%"
+              isPercent
+              points={points}
+              windowSeconds={windowSeconds}
+              stepSeconds={stepSeconds}
+              endUnixMs={endUnixMs}
+              lines={[
+                ...(hasEngine
+                  ? [
+                      {
+                        key: "engine-cache",
+                        label: t("metrics.cacheEngine"),
+                        color: "blue" as const,
+                        emphasis: true,
+                        read: (pt: (typeof points)[number]) =>
+                          pt.engine.cache_hit_ratio === null
+                            ? null
+                            : pt.engine.cache_hit_ratio * 100,
+                      },
+                    ]
+                  : []),
+                {
+                  key: "gateway-cache",
+                  label: t("metrics.cacheGateway"),
+                  color: "green",
+                  dashed: hasEngine,
+                  read: (pt) => (pt.cache_hit_ratio === null ? null : pt.cache_hit_ratio * 100),
+                },
+              ]}
+            />
+            <TimeSeriesChart
+              chartId="routing"
+              title={t("metrics.routingTrend")}
+              unit="%"
+              isPercent
+              points={points}
+              windowSeconds={windowSeconds}
+              stepSeconds={stepSeconds}
+              endUnixMs={endUnixMs}
+              lines={[
+                {
+                  key: "exact-ratio",
+                  label: t("metrics.routeExact"),
+                  color: "green",
+                  read: (pt) => {
+                    const total =
+                      pt.events.route_exact + pt.events.route_approximate + pt.events.route_none;
+                    return total > 0 ? (pt.events.route_exact / total) * 100 : null;
+                  },
+                },
+                {
+                  key: "approx-ratio",
+                  label: t("metrics.routeApprox"),
+                  color: "amber",
+                  read: (pt) => {
+                    const total =
+                      pt.events.route_exact + pt.events.route_approximate + pt.events.route_none;
+                    return total > 0 ? (pt.events.route_approximate / total) * 100 : null;
+                  },
+                },
+              ]}
+            />
+          </div>
+
+          <div className="metrics-breakdown-card single">
+            <StackedBreakdownBar
+              title={t("metrics.routingTitle")}
+              totalLabel={t("metrics.samples", {
+                count:
+                  (scope?.window.route_exact ?? 0) +
+                  (scope?.window.route_approximate ?? 0) +
+                  (scope?.window.route_none ?? 0),
+              })}
+              segments={routingSegments}
+              emptyLabel={t("metrics.noDataInWindow")}
+              headerRight={
+                <HelpTip subject={t("metrics.routingTitle")}>
+                  <p>{t("metrics.routingHint")}</p>
+                </HelpTip>
+              }
+            />
+          </div>
+        </div>
+
+        {/* Group 4: Saturation & Engine Pressure */}
+        <div className="metrics-section-group">
+          <div className="metrics-section-header">
+            <span className="metrics-section-label">{t("metrics.group.saturation")}</span>
+            {hasEngine && scope && (
+              <span className="metrics-engine-meta">
+                {t(engineHeadingKey(scope))} ·{" "}
+                {t("metrics.telemetryMeta", {
+                  reporting: t("metrics.reporting", {
+                    reporting: scope.engine.reporting_nodes,
+                    expected: scope.engine.expected_nodes,
+                  }),
+                  age:
+                    scope.pressure.telemetry_age_ms == null
+                      ? "—"
+                      : `${num(scope.pressure.telemetry_age_ms / 1000)} s`,
+                  resets: num(scope.engine.resets),
+                })}
+              </span>
+            )}
+          </div>
+          <div className="metric-trends">
+            <ComboBarLineChart
+              chartId="concurrency"
+              title={t("metrics.concurrencyTrend")}
+              lineUnit={t("metrics.requestsUnit")}
+              barUnit={t("metrics.requestsUnit")}
+              points={points}
+              windowSeconds={windowSeconds}
+              stepSeconds={stepSeconds}
+              endUnixMs={endUnixMs}
+              references={
+                scope?.pressure.capacity
+                  ? [
+                      {
+                        value: scope.pressure.capacity,
+                        label: `${t("metrics.capacity")} ${num(scope.pressure.capacity)}`,
+                        color: "slate",
+                      },
+                    ]
+                  : undefined
+              }
+              lines={[
+                {
+                  key: "active",
+                  label: t("metrics.active"),
+                  color: "blue",
+                  emphasis: true,
+                  read: (pt) => pt.peaks.active,
+                },
+              ]}
+              bars={
+                scope?.kind === "model"
+                  ? []
+                  : [
+                      {
+                        key: "queued",
+                        label:
+                          scope?.kind === "node" ? t("metrics.engineWaiting") : t("metrics.queued"),
+                        color: "amber",
+                        read: (pt) =>
+                          scope?.kind === "node" ? (pt.peaks.waiting ?? 0) : pt.peaks.queued,
+                      },
+                      ...(scope?.kind === "fleet"
+                        ? [
+                            {
+                              key: "admission",
+                              label: t("metrics.admissionWaiters"),
+                              color: "red" as const,
+                              read: (pt: (typeof points)[number]) => pt.pressure.admission_waiters,
+                            },
+                          ]
+                        : []),
+                    ]
+              }
+            />
+
+            {scope?.kind !== "model" && (
+              <TimeSeriesChart
+                chartId="pending-tokens"
+                title={t("metrics.pendingTokensTrend")}
+                unit="tokens"
+                points={points}
+                windowSeconds={windowSeconds}
+                stepSeconds={stepSeconds}
+                endUnixMs={endUnixMs}
+                lines={[
+                  {
+                    key: "prefill",
+                    label: t("metrics.pendingPrefill"),
+                    color: "blue",
+                    read: (pt) => pt.pressure.pending_prefill_tokens,
+                  },
+                  {
+                    key: "decode",
+                    label: t("metrics.pendingDecode"),
+                    color: "green",
+                    read: (pt) => pt.pressure.pending_decode_tokens,
+                  },
+                ]}
+              />
+            )}
+
+            {hasEngine && (
+              <>
+                <TimeSeriesChart
+                  chartId="engine-kv"
+                  title={t("metrics.kvTrend")}
+                  unit="%"
+                  isPercent
+                  points={points}
+                  windowSeconds={windowSeconds}
+                  stepSeconds={stepSeconds}
+                  endUnixMs={endUnixMs}
+                  references={[
+                    { value: 75, label: "75%", color: "amber" },
+                    { value: 90, label: "90%", color: "red" },
+                  ]}
+                  lines={
+                    scope?.kind === "node"
+                      ? [
+                          {
+                            key: "kv-node",
+                            label: t("metrics.kvNode"),
+                            color: "blue",
+                            emphasis: true,
+                            read: (pt) =>
+                              pt.peaks.kv_usage === null ? null : pt.peaks.kv_usage * 100,
+                          },
+                        ]
+                      : [
+                          {
+                            key: "kv-peak",
+                            label: t("metrics.kvPeak"),
+                            color: "blue",
+                            emphasis: true,
+                            read: (pt) =>
+                              pt.peaks.kv_usage === null ? null : pt.peaks.kv_usage * 100,
+                          },
+                          {
+                            key: "kv-avg",
+                            label: t("metrics.kvAvg"),
+                            color: "green",
+                            dashed: true,
+                            read: (pt) =>
+                              pt.pressure.kv_usage_avg === null
+                                ? null
+                                : pt.pressure.kv_usage_avg * 100,
+                          },
+                        ]
+                  }
+                />
+                <ComboBarLineChart
+                  chartId="engine-queue"
+                  title={t("metrics.engineQueueTrend")}
+                  subtitle={t(engineHeadingKey(scope))}
+                  lineUnit={t("metrics.requestsUnit")}
+                  barUnit="/min"
+                  points={points}
+                  windowSeconds={windowSeconds}
+                  stepSeconds={stepSeconds}
+                  endUnixMs={endUnixMs}
+                  lines={[
+                    {
+                      key: "running",
+                      label: t("metrics.engineRunning"),
+                      color: "blue",
+                      emphasis: true,
+                      read: (pt) => pt.pressure.running,
+                    },
+                    {
+                      key: "waiting",
+                      label: t("metrics.engineWaiting"),
+                      color: "amber",
+                      read: (pt) => pt.pressure.waiting,
+                    },
+                  ]}
+                  bars={[
+                    {
+                      key: "preemptions",
+                      label: t(preemptionLabelKey(scope)),
+                      color: "red",
+                      read: (pt) => pt.engine.preemptions_per_minute ?? 0,
+                    },
+                  ]}
+                />
+              </>
+            )}
+          </div>
+        </div>
+      </SyncedChartGroup>
+
+      {/* Cross-model / cross-node comparison table */}
+      {!nodeId && ((data?.models.length ?? 0) > 0 || (data?.nodes.length ?? 0) > 0) && (
+        <section className="dashboard-panel metrics-compare-panel">
+          <Tabs
+            value={compareTab}
+            onChange={(value) => setCompareTab(value === "nodes" ? "nodes" : "models")}
+          >
+            <div className="metrics-compare-header">
+              <Tabs.List>
+                <Tabs.Tab value="models">
+                  {t("metrics.compareModels")} ({data?.models.length ?? 0})
+                </Tabs.Tab>
+                <Tabs.Tab value="nodes">
+                  {t("metrics.compareNodes")} ({data?.nodes.length ?? 0})
+                </Tabs.Tab>
+              </Tabs.List>
+            </div>
+
+            <Tabs.Panel value="models" className="metrics-compare-body">
+              <Table.ScrollContainer minWidth={680}>
+                <Table highlightOnHover>
+                  <Table.Thead>
+                    <Table.Tr>
+                      <Table.Th>{t("metrics.model")}</Table.Th>
+                      <Table.Th>{t("metrics.colIncoming")}</Table.Th>
+                      <Table.Th>{t("metrics.colOutput")}</Table.Th>
+                      <Table.Th>{t("metrics.colTtft")}</Table.Th>
+                      <Table.Th>{t("metrics.colTpot")}</Table.Th>
+                      <Table.Th>{t("metrics.colCache")}</Table.Th>
+                      <Table.Th>{t("metrics.colFailure")}</Table.Th>
+                      <Table.Th>{t("metrics.colUsage")}</Table.Th>
+                    </Table.Tr>
+                  </Table.Thead>
+                  <Table.Tbody>
+                    {(data?.models ?? []).map((item) => {
+                      const failClass =
+                        (item.failure_ratio ?? 0) >= 0.05
+                          ? "metrics-tone-negative"
+                          : (item.failure_ratio ?? 0) >= 0.01
+                            ? "metrics-tone-warning"
+                            : undefined;
+                      return (
+                        <Table.Tr key={item.id}>
+                          <Table.Td>
+                            <button
+                              type="button"
+                              className="metrics-model-link"
+                              onClick={() => onModel(item.id)}
+                            >
+                              {item.id}
+                            </button>
+                          </Table.Td>
+                          <Table.Td className="tabular">
+                            {num(item.window_rates.incoming ?? item.rates.incoming.smoothed)}
+                          </Table.Td>
+                          <Table.Td className="tabular">
+                            {num(item.window_rates.output ?? item.rates.output.smoothed)}
+                          </Table.Td>
+                          <Table.Td className="tabular">{dur(item.latency.ttft.p95)}</Table.Td>
+                          <Table.Td className="tabular">
+                            {num(item.latency.generation_rate.p50)}
+                          </Table.Td>
+                          <Table.Td className="tabular">{pct(item.cache_hit_ratio)}</Table.Td>
+                          <Table.Td className={`tabular ${failClass ?? ""}`}>
+                            {pct(item.failure_ratio)}
+                          </Table.Td>
+                          <Table.Td className="tabular">{pct(item.usage_coverage)}</Table.Td>
+                        </Table.Tr>
+                      );
+                    })}
+                  </Table.Tbody>
+                </Table>
+              </Table.ScrollContainer>
+            </Tabs.Panel>
+
+            <Tabs.Panel value="nodes" className="metrics-compare-body">
+              <Table.ScrollContainer minWidth={680}>
+                <Table highlightOnHover>
+                  <Table.Thead>
+                    <Table.Tr>
+                      <Table.Th>{t("metrics.node")}</Table.Th>
+                      <Table.Th>{t("metrics.colOutput")}</Table.Th>
+                      <Table.Th>{t("metrics.colTtft")}</Table.Th>
+                      <Table.Th>{t("metrics.colTpot")}</Table.Th>
+                      <Table.Th>{t("metrics.colActive")}</Table.Th>
+                      <Table.Th>{t("metrics.colKv")}</Table.Th>
+                      <Table.Th>{t("metrics.colFailure")}</Table.Th>
+                    </Table.Tr>
+                  </Table.Thead>
+                  <Table.Tbody>
+                    {(data?.nodes ?? []).map((item) => {
+                      const kvPct =
+                        item.pressure.kv_usage != null
+                          ? Math.min(100, Math.round(item.pressure.kv_usage * 100))
+                          : null;
+                      const kvTone =
+                        kvPct === null
+                          ? "blue"
+                          : kvPct >= 90
+                            ? "red"
+                            : kvPct >= 75
+                              ? "amber"
+                              : "blue";
+                      const failClass =
+                        (item.failure_ratio ?? 0) >= 0.05
+                          ? "metrics-tone-negative"
+                          : (item.failure_ratio ?? 0) >= 0.01
+                            ? "metrics-tone-warning"
+                            : undefined;
+                      return (
+                        <Table.Tr key={`${item.id}:${item.instance ?? ""}`}>
+                          <Table.Td>
+                            {onSelectNode ? (
+                              <button
+                                type="button"
+                                className="metrics-model-link"
+                                onClick={() => onSelectNode(item.id)}
+                              >
+                                {item.id}
+                              </button>
+                            ) : (
+                              <span className="mono">{item.id}</span>
+                            )}
+                          </Table.Td>
+                          <Table.Td className="tabular">
+                            {num(item.window_rates.output ?? item.rates.output.smoothed)}
+                          </Table.Td>
+                          <Table.Td className="tabular">{dur(item.latency.ttft.p95)}</Table.Td>
+                          <Table.Td className="tabular">
+                            {num(item.latency.generation_rate.p50)}
+                          </Table.Td>
+                          <Table.Td className="tabular">
+                            {num(item.pressure.active)} / {num(item.pressure.capacity)}
+                          </Table.Td>
+                          <Table.Td className="tabular">
+                            {kvPct !== null ? (
+                              <span className="metrics-inline-bar">
+                                <span>{kvPct}%</span>
+                                <span className="usage-track">
+                                  <i className={kvTone} style={{ width: `${kvPct}%` }} />
+                                </span>
+                              </span>
+                            ) : (
+                              "—"
+                            )}
+                          </Table.Td>
+                          <Table.Td className={`tabular ${failClass ?? ""}`}>
+                            {pct(item.failure_ratio)}
+                          </Table.Td>
+                        </Table.Tr>
+                      );
+                    })}
+                  </Table.Tbody>
+                </Table>
+              </Table.ScrollContainer>
+            </Tabs.Panel>
+          </Tabs>
+        </section>
+      )}
+    </div>
+  );
+
+  if (standalone) {
+    return (
+      <section className="page-frame metrics-page" aria-label={t("metrics.title")}>
+        <header className="page-title-row">
+          <div>
+            <h1>{headingText}</h1>
+            <p className="page-title-subtitle">{t("metrics.subtitle")}</p>
+          </div>
+          {controls}
+        </header>
+        {body}
+      </section>
+    );
+  }
+
+  return (
+    <section className="dashboard-panel observability-panel" aria-label={t("metrics.title")}>
+      <div className="panel-header">
+        <div className="panel-header-title">
+          <h2>{headingText}</h2>
+        </div>
+        {controls}
+      </div>
+      {body}
     </section>
   );
 }

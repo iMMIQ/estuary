@@ -133,6 +133,9 @@ export type Counts = {
   started: number;
   success: number;
   failed: number;
+  failed_client: number;
+  failed_overloaded: number;
+  failed_upstream: number;
   cancelled: number;
   unknown: number;
   retries: number;
@@ -156,6 +159,7 @@ export type Distribution = {
   samples: number;
   p50: number | null;
   p95: number | null;
+  p99: number | null;
   mean: number | null;
   overflow: number;
 };
@@ -163,6 +167,13 @@ export type Distribution = {
 export type Rate = { raw: number | null; smoothed: number | null; mean_60s: number | null };
 
 export type Rates = { incoming: Rate; completed: Rate; input: Rate; output: Rate };
+
+export type WindowRates = {
+  incoming: number | null;
+  completed: number | null;
+  input: number | null;
+  output: number | null;
+};
 
 export type Pressure = {
   active: number;
@@ -173,11 +184,16 @@ export type Pressure = {
   buffer_waiters: number;
   buffer_bytes: number;
   buffer_limit: number;
+  pending_prefill_tokens: number;
+  pending_decode_tokens: number;
   running: number | null;
   waiting: number | null;
   kv_usage: number | null;
+  kv_usage_avg: number | null;
   fresh_nodes: number;
   provider_nodes: number;
+  vllm_nodes: number;
+  orinfer_nodes: number;
   telemetry_age_ms: number | null;
 };
 
@@ -189,10 +205,37 @@ export type Peaks = {
   kv_usage: number | null;
 };
 
+export type PointLatency = {
+  ttft_p50: number | null;
+  ttft_p95: number | null;
+  ttft_p99: number | null;
+  upstream_ttft_p95: number | null;
+  queue_p95: number | null;
+  tpot_p50: number | null;
+  tpot_p95: number | null;
+};
+
+export type PointEvents = {
+  success: number;
+  failed: number;
+  failed_client: number;
+  failed_overloaded: number;
+  failed_upstream: number;
+  cancelled: number;
+  unknown: number;
+  retries: number;
+  route_exact: number;
+  route_approximate: number;
+  route_none: number;
+};
+
 export type Point = {
   peaks: Peaks;
   at_unix_ms: number;
   rates: Rates;
+  latency: PointLatency;
+  events: PointEvents;
+  cache_hit_ratio: number | null;
   ttft_p95: number | null;
   queue_p95: number | null;
   pressure: Pressure;
@@ -209,8 +252,16 @@ export type ScopeSnapshot = {
   window: Counts;
   observed_seconds: number;
   rates: Rates;
+  window_rates: WindowRates;
   latency: Record<
-    "ttft" | "upstream_ttft" | "duration" | "ingress" | "queue" | "tpot" | "generation_rate",
+    | "ttft"
+    | "upstream_ttft"
+    | "duration"
+    | "ingress"
+    | "queue"
+    | "tokenization"
+    | "tpot"
+    | "generation_rate",
     Distribution
   >;
   success_ratio: number | null;

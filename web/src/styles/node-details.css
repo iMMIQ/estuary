@@ -242,41 +242,6 @@
   font-size: 12px;
 }
 
-.metric-tile-grid {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 1px;
-  background: var(--border-soft);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
-  overflow: hidden;
-  margin-top: 14px;
-}
-
-.metric-tile-grid > div {
-  display: flex;
-  min-height: 72px;
-  align-items: center;
-  gap: 10px;
-  padding: 12px 14px;
-  background: var(--panel);
-  color: var(--muted);
-}
-
-.metric-tile-grid span {
-  display: grid;
-  gap: 4px;
-  min-width: 0;
-  color: var(--muted);
-  font-size: 12px;
-}
-
-.metric-tile-grid strong {
-  color: var(--text);
-  font-size: 15px;
-  font-variant-numeric: tabular-nums;
-}
-
 .section-title {
   display: flex;
   align-items: center;
@@ -368,8 +333,5 @@
   .runtime-card,
   .runtime-card:nth-child(-n + 2) {
     grid-column: auto;
-  }
-  .metric-tile-grid {
-    grid-template-columns: 1fr 1fr;
   }
 }

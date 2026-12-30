@@ -3,7 +3,6 @@ import {
   ArrowDown,
   ArrowUp,
   ArrowUpDown,
-  ChevronRight,
   Edit3,
   ExternalLink,
   MoreHorizontal,
@@ -15,7 +14,7 @@ import {
   Server,
   Trash2,
 } from "lucide-react";
-import { type ReactNode, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import {
   formatRate,
   isDraining,
@@ -52,7 +51,6 @@ function kvRatio(node: NodeRecord): number {
 }
 
 export function Upstreams({
-  observabilityPanel,
   metrics,
   nodes,
   loading,
@@ -70,7 +68,6 @@ export function Upstreams({
   onDelete,
   onAdd,
 }: {
-  observabilityPanel: ReactNode;
   metrics: ScopeMetrics[];
   nodes: NodeRecord[];
   loading: boolean;
@@ -218,16 +215,6 @@ export function Upstreams({
           </Button>
         </div>
       </header>
-
-      <details className="page-metrics">
-        <summary>
-          <span className="summary-lead">
-            <ChevronRight size={15} className="summary-chevron" />
-            {t("metrics.title")}
-          </span>
-        </summary>
-        {observabilityPanel}
-      </details>
 
       <div className="upstreams-toolbar">
         <div className="upstreams-search-wrap">

@@ -76,8 +76,8 @@ test("creates an upstream through the management workflow", async ({ page }) => 
   await expect(page.getByRole("heading", { name: "Overview" })).toBeVisible();
   await expect(page.getByRole("heading", { name: "Fleet Summary" })).toBeVisible();
   await expect(page.getByText("Raw Metrics")).toHaveCount(0);
-  await expect(page.getByRole("region", { name: "Gateway observability" })).toBeVisible();
-  await expect(page.locator(".observability-summary").getByText("Output throughput")).toBeVisible();
+  await expect(page.getByRole("region", { name: "Metrics & observability" })).toBeVisible();
+  await expect(page.locator(".overview-kpi-grid").getByText("Output throughput")).toBeVisible();
 
   await page
     .locator("button:visible")

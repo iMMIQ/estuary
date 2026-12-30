@@ -57,15 +57,8 @@ export function summarizeVllm(nodes: NodeRecord[]) {
   const telemetryNodes = nodes.filter((node) => hasProviderTelemetry(node.config.provider.type));
   const vllmOnly = nodes.filter((node) => node.config.provider.type === "vllm");
   const fresh = telemetryNodes.filter((node) => node.admission.telemetry_fresh);
-  const sum = (read: (node: NodeRecord) => number | null) => {
-    const values = fresh
-      .map(read)
-      .filter((value): value is number => value != null && Number.isFinite(value));
-    return values.length ? values.reduce((total, value) => total + value, 0) : null;
-  };
   return {
     nodes: vllmOnly.length,
-    preemptions: sum((node) => node.runtime.preemptions_total),
     exactReady: vllmOnly.filter((node) => node.exact_kv_authoritative).length,
     waitingBlocked: telemetryNodes.filter((node) => node.admission.waiting_watermark_blocked)
       .length,

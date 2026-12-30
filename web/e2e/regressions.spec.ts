@@ -40,7 +40,7 @@ test("supports URL routing, theme switching, and upstream sorting", async ({ pag
   await page.goto("/admin/upstreams/node-slow?tab=metrics");
   await expect(page.getByRole("heading", { name: "node-slow", exact: true })).toBeVisible();
   await expect(
-    page.getByRole("heading", { name: "Gateway observability · node-slow" }),
+    page.getByRole("heading", { name: "Metrics & observability · node-slow" }),
   ).toBeVisible();
 
   // Navigate back to Upstreams via breadcrumb

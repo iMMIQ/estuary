@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { formatRouteUrl, parseRoute } from "./router";
 
 describe("router", () => {
-  test("parses overview and query filters with safe defaults", () => {
+  test("parses overview, metrics, and query filters with safe defaults", () => {
     expect(parseRoute("/admin/", "")).toEqual({
       view: "overview",
       selectedNodeId: null,
@@ -12,11 +12,22 @@ describe("router", () => {
       metricsWindow: 300,
       metricsModel: "",
     });
-    expect(parseRoute("/admin/", "?window=60&model=gpt-4o")).toMatchObject({
-      view: "overview",
-      metricsWindow: 60,
+    expect(parseRoute("/admin/metrics", "?window=3600&model=gpt-4o")).toMatchObject({
+      view: "metrics",
+      metricsWindow: 3600,
       metricsModel: "gpt-4o",
     });
+    expect(
+      formatRouteUrl({
+        view: "metrics",
+        selectedNodeId: null,
+        editorMode: null,
+        detailTab: "overview",
+        logRequestId: null,
+        metricsWindow: 3600,
+        metricsModel: "gpt-4o",
+      }),
+    ).toBe("/admin/metrics?window=3600&model=gpt-4o");
     expect(parseRoute("/admin/", "?window=999")).toMatchObject({
       metricsWindow: 300,
     });
