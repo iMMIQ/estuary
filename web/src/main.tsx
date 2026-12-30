@@ -40,8 +40,8 @@ import { I18nProvider } from "./i18n";
 import "./styles.css";
 
 const theme = createTheme({
-  primaryColor: "indigo",
-  defaultRadius: "md",
+  primaryColor: "blue",
+  defaultRadius: "sm",
   fontFamily:
     'Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", ui-sans-serif, system-ui, sans-serif',
   fontFamilyMonospace:
@@ -60,7 +60,7 @@ createRoot(root).render(
     <I18nProvider>
       <MantineProvider
         theme={theme}
-        defaultColorScheme="dark"
+        defaultColorScheme="auto"
         colorSchemeManager={colorSchemeManager}
       >
         <App />

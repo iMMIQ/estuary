@@ -1,5 +1,5 @@
 import { Button, TextInput, Tooltip } from "@mantine/core";
-import { AlertTriangle, Check, Plus, RefreshCw, ShieldCheck, Trash2 } from "lucide-react";
+import { AlertTriangle, Plus, RefreshCw, ShieldCheck, Trash2 } from "lucide-react";
 import { type ReactNode, useState } from "react";
 import {
   isDraining,
@@ -133,12 +133,6 @@ export function Overview({
       <section className="dashboard-panel">
         <div className="panel-header">
           <h2>{t("overview.fleetSummary")}</h2>
-          {nodesLoaded && attention.length === 0 && (
-            <span className="fleet-health">
-              <Check size={13} />
-              {t("overview.nominal")}
-            </span>
-          )}
         </div>
         <div className="fleet-summary-grid">
           <MetricBox
@@ -180,8 +174,8 @@ export function Overview({
 
       {observabilityPanel}
 
-      <div className="overview-bento">
-        <div className="bento-stack">
+      <div className="overview-columns">
+        <div className="overview-stack">
           {attention.length > 0 && (
             <section className="dashboard-panel">
               <div className="panel-header">
@@ -294,7 +288,7 @@ export function Overview({
           </section>
         </div>
 
-        <div className="bento-stack">
+        <div className="overview-stack">
           <section className="dashboard-panel">
             <div className="panel-header">
               <h2>{t("overview.capacity")}</h2>

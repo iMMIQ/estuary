@@ -3,7 +3,6 @@ import { ChevronRight } from "lucide-react";
 import { useEffect, useId, useRef, useState } from "react";
 import { useTranslation } from "./i18n";
 import {
-  chartAreaPath,
   chartPath,
   finiteMetric,
   metricNumber,
@@ -143,16 +142,6 @@ function Trend({
           <title id={id}>
             {title} · {t("metrics.history")}
           </title>
-          <defs>
-            <linearGradient id={`${id}-grad-0`} x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0%" stopColor="var(--accent)" stopOpacity="0.22" />
-              <stop offset="100%" stopColor="var(--accent)" stopOpacity="0.01" />
-            </linearGradient>
-            <linearGradient id={`${id}-grad-1`} x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0%" stopColor="var(--green)" stopOpacity="0.18" />
-              <stop offset="100%" stopColor="var(--green)" stopOpacity="0.01" />
-            </linearGradient>
-          </defs>
           {[0, 0.5, 1].map((fraction) => (
             <g key={fraction}>
               <line
@@ -183,19 +172,6 @@ function Trend({
               {time(start + (end - start) * fraction)}
             </text>
           ))}
-          {lines.map((line, index) => {
-            if (line.dashed) return null;
-            const areaD = chartAreaPath(history, line.read, x, y, bottom, data.step_seconds * 2000);
-            if (!areaD) return null;
-            return (
-              <path
-                key={`${line.label}-area`}
-                className={`metric-area metric-series-${index}`}
-                fill={`url(#${id}-grad-${index % 2})`}
-                d={areaD}
-              />
-            );
-          })}
           {lines.map((line, index) => (
             <path
               key={line.label}

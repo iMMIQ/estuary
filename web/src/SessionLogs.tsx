@@ -129,7 +129,7 @@ export function SessionLogs({
                   <h1>{t("logs.detail")}</h1>
                   <StatusBadge value={detail.request.outcome} />
                   {detail.request.model && (
-                    <Badge variant="light" color="indigo">
+                    <Badge variant="light" color="blue">
                       {detail.request.model}
                     </Badge>
                   )}

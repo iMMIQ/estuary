@@ -27,9 +27,7 @@ test("sidebar preserves dirty editor when discard is declined", async ({ page })
   await expect(page.getByLabel("Base URL")).toHaveValue("http://new-config.internal:8000/v1");
 });
 
-test("supports URL routing, theme switching, command palette, and upstream sorting", async ({
-  page,
-}) => {
+test("supports URL routing, theme switching, and upstream sorting", async ({ page }) => {
   const slow = record(nodeConfig("node-slow"));
   slow.runtime.active = 12;
   slow.runtime.max_concurrency = 16;
@@ -45,10 +43,8 @@ test("supports URL routing, theme switching, command palette, and upstream sorti
     page.getByRole("heading", { name: "Gateway observability · node-slow" }),
   ).toBeVisible();
 
-  // Command palette jump to Upstreams
-  await page.getByRole("button", { name: "Quick jump…", exact: true }).first().click();
-  await page.getByLabel("Search nodes, pages, or actions…").fill("Upstreams");
-  await page.keyboard.press("Enter");
+  // Navigate back to Upstreams via breadcrumb
+  await page.locator(".breadcrumb-button").click();
   await expect(page).toHaveURL(/\/admin\/upstreams$/);
 
   // Sorting on desktop by Local load
@@ -59,7 +55,10 @@ test("supports URL routing, theme switching, command palette, and upstream sorti
     await expect(firstRow).toContainText("node-slow");
   }
 
-  // Theme switch to Light persists in DOM attribute
+  // Theme switch persists in DOM attribute
+  await page.getByRole("button", { name: "Theme", exact: true }).first().click();
+  await page.getByRole("menuitem", { name: "Dark", exact: true }).click();
+  await expect(page.locator("html")).toHaveAttribute("data-mantine-color-scheme", "dark");
   await page.getByRole("button", { name: "Theme", exact: true }).first().click();
   await page.getByRole("menuitem", { name: "Light", exact: true }).click();
   await expect(page.locator("html")).toHaveAttribute("data-mantine-color-scheme", "light");

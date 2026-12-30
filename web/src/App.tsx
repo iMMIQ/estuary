@@ -16,7 +16,6 @@ import {
   Monitor,
   Moon,
   Plus,
-  Search,
   Server,
   Sun,
   Trash2,
@@ -26,7 +25,6 @@ import {
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { needsAttention } from "./admin-metrics";
 import * as api from "./api";
-import { CommandPalette } from "./CommandPalette";
 import { useTranslation } from "./i18n";
 import type { EditorState } from "./NodeEditor";
 import { createDraft, draftToConfig, recordToDraft, shouldClearApiKey } from "./node-config";
@@ -96,7 +94,7 @@ function LanguageSwitch({ compact = false }: { compact?: boolean }) {
 function ThemeSwitch() {
   const { t } = useTranslation();
   const { colorScheme, setColorScheme } = useMantineColorScheme();
-  const computed = useComputedColorScheme("dark");
+  const computed = useComputedColorScheme("light");
   const Icon = colorScheme === "auto" ? Monitor : computed === "dark" ? Moon : Sun;
   return (
     <Menu position="bottom-end" shadow="md" width={160} withinPortal>
@@ -146,8 +144,7 @@ function initialRoute(): RouteState {
 
 export default function App() {
   const { t, locale } = useTranslation();
-  const { setColorScheme } = useMantineColorScheme();
-  const computedColorScheme = useComputedColorScheme("dark");
+  const computedColorScheme = useComputedColorScheme("light");
 
   const [initial] = useState<RouteState>(initialRoute);
   const [view, setView] = useState<MainView>(initial.view);
@@ -174,7 +171,6 @@ export default function App() {
   const [toast, setToast] = useState<ToastState | null>(null);
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<NodeFilter>("all");
-  const [paletteOpen, setPaletteOpen] = useState(false);
 
   const historyModeRef = useRef<"push" | "replace">("replace");
 
@@ -212,7 +208,7 @@ export default function App() {
   useEffect(() => {
     document.documentElement.style.colorScheme = computedColorScheme;
     const meta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
-    if (meta) meta.content = computedColorScheme === "dark" ? "#090c12" : "#f6f8fc";
+    if (meta) meta.content = computedColorScheme === "dark" ? "#111113" : "#f8f8f7";
   }, [computedColorScheme]);
 
   useEffect(() => {
@@ -220,18 +216,6 @@ export default function App() {
     const timeout = window.setTimeout(() => setToast(null), 6000);
     return () => window.clearTimeout(timeout);
   }, [toast]);
-
-  // Global Cmd/Ctrl+K command palette shortcut
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
-        event.preventDefault();
-        setPaletteOpen((open) => !open);
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
 
   // Sync URL with current application route state
   useEffect(() => {
@@ -499,21 +483,11 @@ export default function App() {
       <aside className="desktop-sidebar">
         <div className="brand">
           <span className="brand-mark" aria-hidden="true">
-            <Waves size={18} />
+            <Waves size={16} />
           </span>
           <strong>Estuary</strong>
           {status?.version && <span className="brand-tag">v{status.version}</span>}
         </div>
-        <button
-          type="button"
-          className="command-trigger"
-          aria-label={t("command.trigger")}
-          onClick={() => setPaletteOpen(true)}
-        >
-          <Search size={13} />
-          <span>{t("command.trigger")}</span>
-          <kbd>⌘K</kbd>
-        </button>
         <nav aria-label={t("nav.label")}>
           <button
             type="button"
@@ -573,14 +547,6 @@ export default function App() {
           <strong>Estuary</strong>
         </div>
         <div className="mobile-toolbar-actions">
-          <button
-            type="button"
-            className="sidebar-utility-btn icon-only"
-            aria-label={t("command.trigger")}
-            onClick={() => setPaletteOpen(true)}
-          >
-            <Search size={14} />
-          </button>
           <ThemeSwitch />
           <LanguageSwitch />
         </div>
@@ -724,19 +690,6 @@ export default function App() {
           </button>
         </nav>
       )}
-
-      <CommandPalette
-        opened={paletteOpen}
-        onClose={() => setPaletteOpen(false)}
-        nodes={nodes}
-        paused={paused}
-        onNavigate={changeView}
-        onSelectNode={(nodeId) => openNodeById(nodeId)}
-        onAddNode={openAdd}
-        onRefresh={() => void refresh()}
-        onTogglePaused={() => setPaused((value) => !value)}
-        onSetColorScheme={setColorScheme}
-      />
 
       <Modal
         opened={Boolean(pendingDiscardAction)}

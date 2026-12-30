@@ -1,4 +1,9 @@
 @import "./styles/tokens.css";
 @import "./styles/layout.css";
 @import "./styles/components.css";
-@import "./styles/pages.css";
+@import "./styles/overview.css";
+@import "./styles/observability.css";
+@import "./styles/upstreams.css";
+@import "./styles/node-details.css";
+@import "./styles/node-editor.css";
+@import "./styles/session-logs.css";
