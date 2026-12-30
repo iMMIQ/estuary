@@ -68,7 +68,7 @@ Every CLI flag has a matching `ESTUARY_*` environment variable. Run `estuary --h
 | `ESTUARY_TARGET_TPOT_MS` | `--target-tpot-ms` | `50.0` | Target inter-token latency (TPOT) in milliseconds for adaptive TPOT scoring. |
 | `ESTUARY_KV_PRESSURE_WEIGHT` | `--kv-pressure-weight` | `4.0` | Weight of high KV-cache usage and preemption penalties in adaptive scoring. |
 | `ESTUARY_EVICTION_WEIGHT` | `--eviction-weight` | `0.6` | Weight of KV eviction risk penalty for large cold prompts on warm, high-usage nodes. |
-| `ESTUARY_ADAPTIVE_SCORING` | `--adaptive-scoring` | `true` | Enable adaptive latency, KV-pressure, and cache-aware scoring (CLI alias `--adaptive-physics`; `false` uses the simpler linear weighted sum). |
+| `ESTUARY_ADAPTIVE_SCORING` | `--adaptive-scoring` | `true` | Enable adaptive latency, KV-pressure, and cache-aware scoring (legacy aliases `--adaptive-physics` / `ESTUARY_ADAPTIVE_PHYSICS`; `false` uses the simpler linear weighted sum). |
 | `ESTUARY_REQUEST_STATS_STALE_MS` | `--request-stats-stale-ms` | `60000` | Staleness window for per-node latency, error, and typical output token samples. |
 | `ESTUARY_PREFIX_ENABLED` | `--prefix-enabled` | `true` | Enable prompt-prefix cache affinity (exact and approximate). |
 | `ESTUARY_PREFIX_CACHE_THRESHOLD` | `--prefix-cache-threshold` | `0.5` | Minimum approximate match ratio (`0.0`–`1.0`) for approximate credit and remote vLLM tokenization gating. |

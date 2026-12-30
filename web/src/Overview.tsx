@@ -239,7 +239,7 @@ export function Overview({
           </div>
           <small>
             {t("metrics.failure")} {pct(fleet?.failure_ratio)} · {t("metrics.retries")}{" "}
-            {num(fleet?.window.retries ?? 0)}
+            {num(fleet?.window.retries)}
           </small>
         </div>
 

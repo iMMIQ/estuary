@@ -36,7 +36,7 @@ pub(super) async fn admin_index() -> Response {
 
 fn is_spa_route(path: &str) -> bool {
     let first = path.split('/').next().unwrap_or_default();
-    matches!(first, "upstreams" | "logs")
+    matches!(first, "metrics" | "upstreams" | "logs")
 }
 
 pub(super) async fn admin_asset(Path(asset): Path<String>, headers: HeaderMap) -> Response {

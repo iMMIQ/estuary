@@ -128,7 +128,7 @@ Configure an OpenAI-compatible provider pointing to `http://127.0.0.1:8080/v1` (
 | `GET /admin/` | Embedded English / Simplified Chinese management application (also redirected from `/` and `/admin`). |
 | `GET /admin/api/status` | Fleet, queue, connection, top active client IPs, persisted IP limits, and response-buffer summary. |
 | `GET /admin/api/events` | SSE stream emitting `event: revision` whenever SQLite `control_state.revision` advances (15s keep-alive). |
-| `GET /admin/api/observability` | Windowed operational telemetry (`scope=fleet\|node\|model`, `id=...`, `window=60\|300\|900`). See [Observability](observability.md#observability-api). |
+| `GET /admin/api/observability` | Windowed operational telemetry (`scope=fleet\|node\|model`, `id=...`, `window=60\|300\|900\|3600`). See [Observability](observability.md#observability-api). |
 | `GET /admin/api/process` | Local process lifecycle state, queue counters, and response-buffer state. |
 | `PUT /admin/api/process/drain` | Initiates graceful shutdown (`202 Accepted`); disables readiness, waits withdrawal delay, drains, and exits. |
 
@@ -167,8 +167,9 @@ Legacy read/drain aliases `GET /admin/nodes` and `PUT`/`DELETE /admin/nodes/{id}
 
 Served from `/admin/` out of embedded precompressed `.gz` assets (decompressed on the fly if the client does not accept gzip), the web UI includes:
 
-- **Navigation**: URL routing (`/admin/`, `/admin/upstreams/*`, `/admin/logs/*`), light/dark/system theme switching, English / Simplified Chinese switching, and live/pause refresh controls.
-- **Overview**: Fleet counts with click-to-filter links, throughput and latency line charts (`1m`/`5m`/`15m` windows, synchronized crosshair tooltips), routing/capacity summaries, top client IPs, and per-IP connection limits.
+- **Navigation**: URL routing (`/admin/`, `/admin/metrics`, `/admin/upstreams/*`, `/admin/logs/*`), light/dark/system theme switching, English / Simplified Chinese switching, and live/pause refresh controls.
+- **Overview**: Fleet counts with click-to-filter links, KPI sparklines, headline request/TTFT charts, scheduling/cache and capacity summaries, top client IPs, and per-IP connection limits.
+- **Metrics**: Dedicated observability view (`/admin/metrics`) with aligned `1m`/`5m`/`15m`/`1h` windows, synchronized crosshair charts, failure and routing breakdowns, engine pressure telemetry, and model/node drill-down tables.
 - **Upstreams & Node Details**: Sortable, searchable, paginated node table with KV-cache usage, quick actions, runtime and `vllm`/`orinfer` telemetry views, model mappings, and drain/resume/delete controls.
 - **Node Editor**: Multi-step form with provider presets (`vllm`, `orinfer`, `openai`), live validation, preflight connection testing, unsaved-changes confirmation, and revision-conflict resolution (reload or field-level merge).
 - **Session Logs**: Time and session filters, cursor pagination, per-attempt latency bars, and expandable conversation / highlighted-JSON payload views.

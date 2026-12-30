@@ -272,6 +272,7 @@ async fn admin_assets_serve_precompressed_bytes_with_matching_content_type_and_c
 #[tokio::test]
 async fn admin_asset_falls_back_only_for_spa_routes_including_dotted_node_ids() {
     for route in [
+        "metrics",
         "upstreams",
         "upstreams/new",
         "upstreams/vllm-0.internal",

@@ -1,9 +1,12 @@
-use std::path::PathBuf;
+use std::{ffi::OsString, path::PathBuf};
 
 use anyhow::Result;
-use clap::Parser;
+use clap::{ArgMatches, CommandFactory, FromArgMatches, Parser, parser::ValueSource};
 use estuary::{Gateway, Settings};
+use tracing::warn;
 use tracing_subscriber::EnvFilter;
+
+const LEGACY_ADAPTIVE_ENV: &str = "ESTUARY_ADAPTIVE_PHYSICS";
 
 #[derive(Debug, Parser)]
 #[command(version = estuary::VERSION, about)]
@@ -16,12 +19,48 @@ struct Cli {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let cli = Cli::parse();
+    let (cli, used_legacy_adaptive_env) = parse_cli()?;
     init_tracing(cli.settings.server.log_json);
+    if used_legacy_adaptive_env {
+        warn!("ESTUARY_ADAPTIVE_PHYSICS is deprecated; set ESTUARY_ADAPTIVE_SCORING instead");
+    }
     cli.settings.validate()?;
     Gateway::build_with_database(cli.settings, &cli.database)?
         .run()
         .await
+}
+
+fn parse_cli() -> Result<(Cli, bool)> {
+    let matches = Cli::command().get_matches();
+    let cli = Cli::from_arg_matches(&matches)?;
+    apply_legacy_adaptive_env(cli, &matches, std::env::var_os(LEGACY_ADAPTIVE_ENV))
+}
+
+fn apply_legacy_adaptive_env(
+    mut cli: Cli,
+    matches: &ArgMatches,
+    legacy_env: Option<OsString>,
+) -> Result<(Cli, bool)> {
+    if matches.value_source("adaptive_scoring") != Some(ValueSource::DefaultValue) {
+        return Ok((cli, false));
+    }
+    let Some(raw) = legacy_env else {
+        return Ok((cli, false));
+    };
+    let value = raw
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("{LEGACY_ADAPTIVE_ENV} must be valid UTF-8"))?;
+    if value.is_empty() {
+        return Ok((cli, false));
+    }
+    cli.settings.routing.adaptive_scoring = match value {
+        "true" => true,
+        "false" => false,
+        other => anyhow::bail!(
+            "invalid {LEGACY_ADAPTIVE_ENV} value {other:?}; expected \"true\" or \"false\""
+        ),
+    };
+    Ok((cli, true))
 }
 
 fn init_tracing(json: bool) {
@@ -110,5 +149,33 @@ mod tests {
         assert!(!settings.routing.prefix.enabled);
         assert_eq!(settings.health.interval_ms, 2500);
         assert_eq!(settings.server.max_buffered_response_bytes, 134_217_728);
+    }
+
+    #[test]
+    fn legacy_adaptive_env_applies_only_when_unset_and_validates_value() {
+        let matches = Cli::command().try_get_matches_from(["estuary"]).unwrap();
+        let cli = Cli::from_arg_matches(&matches).unwrap();
+        let (parsed, used_legacy) =
+            apply_legacy_adaptive_env(cli, &matches, Some(OsString::from("false"))).unwrap();
+        assert!(used_legacy);
+        assert!(!parsed.settings.routing.adaptive_scoring);
+
+        let cli = Cli::from_arg_matches(&matches).unwrap();
+        let (parsed, used_legacy) =
+            apply_legacy_adaptive_env(cli, &matches, Some(OsString::from(""))).unwrap();
+        assert!(!used_legacy);
+        assert!(parsed.settings.routing.adaptive_scoring);
+
+        let cli = Cli::from_arg_matches(&matches).unwrap();
+        assert!(apply_legacy_adaptive_env(cli, &matches, Some(OsString::from("maybe"))).is_err());
+
+        let explicit = Cli::command()
+            .try_get_matches_from(["estuary", "--adaptive-scoring", "true"])
+            .unwrap();
+        let cli = Cli::from_arg_matches(&explicit).unwrap();
+        let (parsed, used_legacy) =
+            apply_legacy_adaptive_env(cli, &explicit, Some(OsString::from("false"))).unwrap();
+        assert!(!used_legacy);
+        assert!(parsed.settings.routing.adaptive_scoring);
     }
 }
