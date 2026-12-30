@@ -618,7 +618,7 @@ dependencies = [
 
 [[package]]
 name = "estuary"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -659,11 +659,11 @@ dependencies = [
 
 [[package]]
 name = "estuary-assets"
-version = "0.6.0"
+version = "0.7.0"
 
 [[package]]
 name = "estuary-bench"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -678,7 +678,7 @@ dependencies = [
 
 [[package]]
 name = "estuary-contract"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -687,7 +687,7 @@ dependencies = [
 
 [[package]]
 name = "estuary-version"
-version = "0.6.0"
+version = "0.7.0"
 
 [[package]]
 name = "fallible-iterator"
