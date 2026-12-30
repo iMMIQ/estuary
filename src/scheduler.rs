@@ -23,8 +23,8 @@ use crate::{
     time::Instant as SimInstant,
 };
 
-mod physics;
-use physics::{HotPrefixPlanner, InFlightPrefixTracker, apply_psks_scoring};
+mod scoring;
+use scoring::{HotPrefixPlanner, InFlightPrefixTracker, ScoringContext, score_candidates};
 
 /// Maximum number of leading eligible waiters inspected when matching a freed
 /// node slot under saturation.
@@ -261,14 +261,14 @@ impl WaiterDispatcher {
             }
             let oldest = *oldest_at.get_or_insert(waiter.enqueued_at);
             if !eligible_indices.is_empty()
-                && (!self.config.adaptive_physics
+                && (!self.config.adaptive_scoring
                     || eligible_indices.len() >= QUEUE_WINDOW_MAX_CANDIDATES
                     || waiter.enqueued_at.saturating_duration_since(oldest) > max_lag)
             {
                 break;
             }
             eligible_indices.push(idx);
-            if !self.config.adaptive_physics {
+            if !self.config.adaptive_scoring {
                 break;
             }
         }
@@ -278,13 +278,13 @@ impl WaiterDispatcher {
 
         let oldest_idx = eligible_indices[0];
         let force_oldest =
-            !self.config.adaptive_physics || waiters[oldest_idx].skips >= QUEUE_MAX_SKIPS;
+            !self.config.adaptive_scoring || waiters[oldest_idx].skips >= QUEUE_MAX_SKIPS;
         let oldest_at = waiters[oldest_idx].enqueued_at;
         let cap = node.max_concurrency().max(1) as f64;
         let active = snap.scheduling_load as f64;
         let normalized_load = ((active + 1.0) / cap) / node.weight();
         let decode_ratio = (snap.workload.decoding_requests as f64 / cap).clamp(0.0, 1.5);
-        let fleet_output = snap.physics.typical_output_tokens.unwrap_or(256);
+        let fleet_output = snap.latency.typical_output_tokens.unwrap_or(256);
 
         let score_waiter = |waiter: &QueuedWaiter| -> (f64, usize, usize, usize) {
             let input_tokens = waiter.prefix_input.input_tokens();
@@ -557,9 +557,9 @@ impl Scheduler {
 
     /// Adaptive remote `/render` tokenization gate.
     ///
-    /// Under `adaptive_physics`, skips cold remote tokenization for short prompts
-    /// or when the cluster is already saturated/queueing so burst traffic does
-    /// not pay synchronous HTTP RTTs for marginal cache savings.
+    /// Under `adaptive_scoring`, skips remote tokenization for short prompts
+    /// or when the cluster is already busy/queueing so bursts do not pay
+    /// synchronous HTTP RTTs for marginal cache savings.
     pub fn should_remote_tokenize(&self, input: &PrefixInput) -> bool {
         self.should_remote_tokenize_with_match(input).0
     }
@@ -578,7 +578,7 @@ impl Scheduler {
         if !worth {
             return (false, matched);
         }
-        if !self.config.adaptive_physics {
+        if !self.config.adaptive_scoring {
             return (true, matched);
         }
         let tokens = input.input_tokens();
@@ -611,7 +611,7 @@ impl Scheduler {
     }
 
     fn record_dispatch_signals(&self, candidate: &Candidate, prefix_input: &PrefixInput) {
-        if !self.config.adaptive_physics || !self.config.prefix.enabled {
+        if !self.config.adaptive_scoring || !self.config.prefix.enabled {
             return;
         }
         let Some((hot_fp, full_fp)) = prefix_input.prefix_fingerprint() else {
@@ -624,7 +624,7 @@ impl Scheduler {
         let _ = self.hot_prefixes.observe(hot_fp);
         let p_rate = candidate
             .snapshot
-            .physics
+            .latency
             .prefill_ms_per_token
             .unwrap_or(0.08);
         let est_prefill_ms = (candidate.prefill_tokens as f64) * p_rate;
@@ -893,15 +893,15 @@ impl Scheduler {
             let active = snapshot.scheduling_load as f64;
             let capacity = node.max_concurrency() as f64;
             let load = ((active + 1.0) / capacity) / node.weight();
-            let base_score = if self.config.adaptive_physics {
+            let base_score = if self.config.adaptive_scoring {
                 0.0
             } else {
                 let normalized_latency = snapshot
-                    .physics
+                    .latency
                     .ttft_ewma_ms
-                    .or(snapshot.physics.latency_ewma_ms)
+                    .or(snapshot.latency.latency_ewma_ms)
                     .map_or(0.0, |latency_ms| latency_ms / self.config.target_latency_ms);
-                let error_ewma = snapshot.physics.error_ewma_decayed;
+                let error_ewma = snapshot.latency.error_ewma_decayed;
                 let health_penalty = match snapshot.health {
                     HealthState::Healthy => 0.0,
                     HealthState::Degraded => 0.35,
@@ -934,17 +934,19 @@ impl Scheduler {
             return Err(GatewayError::NoHealthyNode(model_name));
         }
 
-        if self.config.adaptive_physics {
+        if self.config.adaptive_scoring {
             let queued = self.queued_requests.load(AtomicOrdering::Relaxed);
-            apply_psks_scoring(
+            score_candidates(
                 &mut candidates,
-                prefix_input,
-                prefix_match,
-                &self.exact_cache,
-                &self.hot_prefixes,
-                &self.in_flight_prefixes,
-                &self.config,
-                queued,
+                &ScoringContext {
+                    prefix_input,
+                    prefix_match,
+                    exact_cache: &self.exact_cache,
+                    hot_planner: &self.hot_prefixes,
+                    in_flight_shadow: &self.in_flight_prefixes,
+                    config: &self.config,
+                    queued_requests: queued,
+                },
             );
         } else {
             self.apply_cache_affinity(&mut candidates, prefix_input, prefix_match);
@@ -1024,7 +1026,7 @@ impl Scheduler {
             candidate.decode_tokens = prefix_input.output_tokens(
                 candidate
                     .snapshot
-                    .physics
+                    .latency
                     .typical_output_tokens
                     .unwrap_or(256),
             );
@@ -1779,7 +1781,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn psks_avoids_slow_tpot_straggler_even_with_cached_prefix() {
+    async fn adaptive_avoids_slow_tpot_straggler_even_with_cached_prefix() {
         let straggler = node("a-straggler", 8);
         let healthy = node("z-healthy", 8);
         let peer = node("m-healthy", 8);
@@ -1809,7 +1811,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn psks_diverts_away_from_high_kv_usage_and_preempting_node() {
+    async fn adaptive_diverts_away_from_high_kv_usage_and_preempting_node() {
         let full_kv = vllm_node("a-full-kv", 16);
         let spare_kv = vllm_node("z-spare-kv", 16);
         full_kv.record_vllm_telemetry_extended(
@@ -1862,7 +1864,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn psks_strips_cache_affinity_from_overloaded_429_node() {
+    async fn adaptive_strips_cache_affinity_from_overloaded_429_node() {
         let overloaded = node("a-overloaded", 8);
         let healthy = node("z-healthy", 8);
         let scheduler = Scheduler::new(
@@ -1881,7 +1883,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn psks_live_decode_progress_extends_reasoning_workload_and_cleans_up() {
+    async fn live_decode_progress_extends_reasoning_workload_and_cleans_up() {
         let only = node("only", 4);
         let scheduler = Scheduler::new(vec![Arc::clone(&only)], RoutingConfig::default());
         let selected = scheduler
@@ -1907,7 +1909,7 @@ mod tests {
             only.snapshot().pending_decode_tokens > 256,
             "long streaming generation should dynamically extend reserved decode work"
         );
-        let stats = only.physics_stats(Duration::from_secs(60));
+        let stats = only.latency_stats(Duration::from_secs(60));
         assert!(stats.tpot_ewma_ms.is_some_and(|v| (v - 20.0).abs() < 1.0));
         assert!(stats.base_tpot_ewma_ms.is_some());
 
@@ -1920,7 +1922,7 @@ mod tests {
     }
 
     #[test]
-    fn psks_adaptive_remote_tokenize_gate_skips_short_and_keeps_long_prompts() {
+    fn adaptive_remote_tokenize_gate_skips_short_and_keeps_long_prompts() {
         let scheduler = Scheduler::new(vec![node("n0", 8)], RoutingConfig::default());
         let short = prompt("short cached prompt");
         scheduler.prefix_directory().record("n0", &short);
@@ -1933,7 +1935,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn psks_in_flight_prefix_shadow_curbs_cold_start_stampede() {
+    async fn in_flight_prefix_shadow_curbs_cold_start_stampede() {
         let first = node("a-first", 8);
         let second = node("b-second", 8);
         let scheduler = Scheduler::new(

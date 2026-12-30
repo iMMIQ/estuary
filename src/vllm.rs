@@ -307,9 +307,8 @@ impl VllmManager {
             return RoutingTokenization::new(None, "directory_unavailable", started);
         }
 
-        // Prefer healthy, non-straggler, non-cooled-down nodes for `/render`
-        // rather than blindly picking the lowest-load node (which PSKS may have
-        // drained precisely because it is degraded or a straggler).
+        // Prefer healthy, responsive, non-cooled-down nodes for `/render` rather than
+        // picking the lowest-load node (which may have been drained because it is slow or degraded).
         let now = Instant::now();
         let health_map = self.tokenize_health.lock().clone();
         let stale_after = Duration::from_secs(60);
@@ -323,13 +322,13 @@ impl VllmManager {
                 };
                 let tok = health_map.get(n.id()).copied().unwrap_or_default();
                 let cooled_down = u8::from(tok.cooldown_until.is_some_and(|until| until > now));
-                let phys = n.physics_stats(stale_after);
+                let lat = n.latency_stats(stale_after);
                 let impaired =
-                    u8::from(phys.error_ewma_decayed >= 0.1 || phys.overload_backoff > 0.0);
+                    u8::from(lat.error_ewma_decayed >= 0.1 || lat.overload_backoff > 0.0);
                 // Quantize base TPOT in 20ms buckets so normal jitter doesn't
-                // disturb load balancing, while 4x stragglers sort behind healthy peers.
+                // disturb load balancing, while much slower nodes sort behind healthy peers.
                 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                let speed_bucket = phys
+                let speed_bucket = lat
                     .base_tpot_ewma_ms
                     .map_or(0u32, |ms| (ms / 20.0).floor() as u32);
                 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]

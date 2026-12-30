@@ -1363,7 +1363,7 @@ orinfer_request_latency_seconds_count{model=\"qwen\"} 12\n";
         Some(4.0)
     );
 
-    // Pre-P2 Orinfer exposition without step counters or KV ratio falls back cleanly.
+    // Older Orinfer metrics without step counters or KV ratio fall back to completion counters.
     let legacy_body = b"orinfer_requests_running{model=\"qwen\"} 1\n\
 orinfer_requests_waiting{model=\"qwen\"} 0\n\
 orinfer_prompt_tokens_total{model=\"qwen\"} 500\n\

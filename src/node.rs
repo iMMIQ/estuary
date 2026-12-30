@@ -197,7 +197,7 @@ pub(crate) struct VllmPressure {
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct NodePhysicsStats {
+pub(crate) struct NodeLatencyStats {
     pub latency_ewma_ms: Option<f64>,
     pub ttft_ewma_ms: Option<f64>,
     pub ttft_age_secs: Option<f64>,
@@ -216,7 +216,7 @@ pub(crate) struct NodeSchedulingSnapshot {
     pub scheduling_load: usize,
     pub health: HealthState,
     pub workload: Workload,
-    pub physics: NodePhysicsStats,
+    pub latency: NodeLatencyStats,
     pub vllm: Option<VllmPressure>,
 }
 
@@ -856,13 +856,13 @@ impl Node {
             local_active.max(pressure.running.saturating_add(pressure.waiting))
         });
         let workload = self.scheduling_workload();
-        let physics = self.physics_stats(stale_after);
+        let latency = self.latency_stats(stale_after);
         NodeSchedulingSnapshot {
             local_active,
             scheduling_load,
             health,
             workload,
-            physics,
+            latency,
             vllm,
         }
     }
@@ -1129,7 +1129,7 @@ impl Node {
         }
     }
 
-    pub(crate) fn physics_stats(&self, stale_after: Duration) -> NodePhysicsStats {
+    pub(crate) fn latency_stats(&self, stale_after: Duration) -> NodeLatencyStats {
         let now = Instant::now();
         let stats = self.engine.stats.lock();
         let req_age = stats
@@ -1177,7 +1177,7 @@ impl Node {
             .output_updated_at
             .filter(|updated| now.saturating_duration_since(*updated) <= stale_after)
             .map(|_| (stats.output_tokens_ewma.ceil() as usize).max(1));
-        NodePhysicsStats {
+        NodeLatencyStats {
             latency_ewma_ms,
             ttft_ewma_ms,
             ttft_age_secs,
@@ -1600,9 +1600,8 @@ impl NodeLease {
         }
     }
 
-    /// Record incremental streaming output progress to keep TPOT and active KV
-    /// footprint accurate mid-request (critical for straggler detection and
-    /// long chain-of-thought reasoning models).
+    /// Record incremental streaming output to keep TPOT and active KV estimates
+    /// up to date during long responses.
     pub fn record_decode_progress(&self, delta_tokens: usize, elapsed: Duration) {
         if delta_tokens == 0 {
             return;

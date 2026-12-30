@@ -1,4 +1,4 @@
-//! Physics-grounded simulated vLLM continuous-batching and paged KV-cache engine.
+//! Simulated vLLM continuous-batching and paged KV-cache engine.
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 

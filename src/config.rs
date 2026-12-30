@@ -15,17 +15,17 @@ pub use estuary_contract::config::{
 #[derive(Clone, Debug, Default, Deserialize, Serialize, Args)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
-    #[command(flatten)]
+    #[command(flatten, next_help_heading = "Server & Limits")]
     pub server: ServerConfig,
-    #[command(flatten)]
+    #[command(flatten, next_help_heading = "Routing & Scheduling")]
     pub routing: RoutingConfig,
-    #[command(flatten)]
+    #[command(flatten, next_help_heading = "Health Checks")]
     pub health: HealthConfig,
-    #[command(flatten)]
+    #[command(flatten, next_help_heading = "Circuit Breaker")]
     pub circuit_breaker: CircuitBreakerConfig,
-    #[command(flatten)]
+    #[command(flatten, next_help_heading = "Retries")]
     pub retry: RetryConfig,
-    #[command(flatten)]
+    #[command(flatten, next_help_heading = "Session Logging")]
     pub session_log: SessionLogConfig,
     #[arg(skip)]
     pub nodes: Vec<NodeConfig>,
@@ -285,15 +285,17 @@ pub struct RoutingConfig {
     #[arg(long, env = "ESTUARY_EVICTION_WEIGHT", default_value_t = 0.6)]
     pub eviction_weight: f64,
     #[arg(
-        long,
-        env = "ESTUARY_ADAPTIVE_PHYSICS",
+        long = "adaptive-scoring",
+        alias = "adaptive-physics",
+        env = "ESTUARY_ADAPTIVE_SCORING",
         action = ArgAction::Set,
         default_value_t = true
     )]
-    pub adaptive_physics: bool,
+    #[serde(alias = "adaptive_physics")]
+    pub adaptive_scoring: bool,
     #[arg(long, env = "ESTUARY_REQUEST_STATS_STALE_MS", default_value_t = 60_000)]
     pub request_stats_stale_ms: u64,
-    #[command(flatten)]
+    #[command(flatten, next_help_heading = "Prefix Cache")]
     pub prefix: PrefixConfig,
 }
 
@@ -313,7 +315,7 @@ impl Default for RoutingConfig {
             target_tpot_ms: 50.0,
             kv_pressure_weight: 4.0,
             eviction_weight: 0.6,
-            adaptive_physics: true,
+            adaptive_scoring: true,
             request_stats_stale_ms: 60_000,
             prefix: PrefixConfig::default(),
         }

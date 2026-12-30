@@ -32,17 +32,17 @@ pub enum PolicyKind {
     PowerOfTwo,
     /// Greedy prefix affinity (longest approximate prefix match regardless of load).
     PrefixSticky,
-    /// Legacy Estuary v1 `Scheduler` with exact KV directory (`adaptive_physics = false`).
+    /// Linear weighted Estuary `Scheduler` with exact KV directory (`adaptive_scoring = false`).
     EstuaryV1,
-    /// Real Estuary v2 (PSKS) `Scheduler` using approximate radix-tree prefix affinity.
+    /// Adaptive Estuary `Scheduler` using approximate radix-tree prefix affinity.
     EstuaryApprox,
-    /// Real Estuary v2 (PSKS) `Scheduler` with authoritative exact KV directory + adaptive `/render` gate.
+    /// Adaptive Estuary `Scheduler` with exact KV directory + adaptive `/render` gate.
     EstuaryFull,
-    /// Ablation: real Estuary v2 `Scheduler` with prefix affinity disabled.
+    /// Ablation: adaptive Estuary `Scheduler` with prefix affinity disabled.
     EstuaryNoPrefix,
-    /// Ablation: real Estuary v2 `Scheduler` with prefill & decode token scoring disabled.
+    /// Ablation: adaptive Estuary `Scheduler` with prefill & decode token scoring disabled.
     EstuaryNoTokens,
-    /// Ablation: real Estuary v2 `Scheduler` with cache-affinity imbalance decay disabled.
+    /// Ablation: adaptive Estuary `Scheduler` with cache-affinity imbalance decay disabled.
     EstuaryNoDecay,
 }
 
@@ -103,7 +103,7 @@ impl PolicyKind {
     pub fn routing_config(self) -> RoutingConfig {
         match self {
             Self::EstuaryV1 => RoutingConfig {
-                adaptive_physics: false,
+                adaptive_scoring: false,
                 ..RoutingConfig::default()
             },
             Self::EstuaryNoPrefix => RoutingConfig {
