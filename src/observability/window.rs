@@ -2,16 +2,25 @@ use std::collections::VecDeque;
 
 use estuary_contract::observability::{Counts, Distribution};
 
-pub(super) const RETENTION: u64 = 900;
-pub(super) const STEP: u64 = 5;
-const BUCKET_SECONDS: u64 = 10;
-const BINS: usize = 80;
-pub(super) const LATENCIES: [&str; 7] = [
+pub(super) const RETENTION_SHORT: u64 = 60;
+pub(super) const STEP_SHORT: u64 = 1;
+pub(super) const RETENTION_MEDIUM: u64 = 900;
+pub(super) const STEP_MEDIUM: u64 = 5;
+pub(super) const RETENTION_LONG: u64 = 3600;
+pub(super) const STEP_LONG: u64 = 15;
+
+const FINE_BUCKET_SECONDS: u64 = 10;
+const COARSE_BUCKET_SECONDS: u64 = 60;
+const BINS: usize = 124;
+
+pub(super) const LATENCY_COUNT: usize = 8;
+pub(super) const LATENCIES: [&str; LATENCY_COUNT] = [
     "ttft",
     "upstream_ttft",
     "duration",
     "ingress",
     "queue",
+    "tokenization",
     "tpot",
     "generation_rate",
 ];
@@ -22,7 +31,7 @@ const fn histogram_bounds() -> [f64; BINS] {
     let mut value = 0.000_5;
     while index < BINS {
         bounds[index] = value;
-        value *= 1.25;
+        value *= 1.15;
         index += 1;
     }
     bounds[BINS - 1] = f64::INFINITY;
@@ -32,7 +41,7 @@ const BOUNDS: [f64; BINS] = histogram_bounds();
 
 #[derive(Clone, Debug)]
 pub(super) struct Histogram {
-    bins: [u64; BINS],
+    bins: [u32; BINS],
     sum: f64,
     count: u64,
 }
@@ -54,24 +63,25 @@ impl Histogram {
             return;
         }
         let index = BOUNDS.partition_point(|bound| *bound < value).min(BINS - 1);
-        self.bins[index] += 1;
-        self.count += 1;
+        self.bins[index] = self.bins[index].saturating_add(1);
+        self.count = self.count.saturating_add(1);
         self.sum += value;
     }
     fn add(&mut self, other: &Self) {
         for (sum, value) in self.bins.iter_mut().zip(other.bins) {
-            *sum += value;
+            *sum = sum.saturating_add(value);
         }
         self.sum += other.sum;
-        self.count += other.count;
+        self.count = self.count.saturating_add(other.count);
     }
     fn quantile(&self, fraction: f64) -> Option<f64> {
         if self.count == 0 {
             return None;
         }
         let rank = (self.count as f64 * fraction).max(1.0);
-        let mut seen = 0;
+        let mut seen: u64 = 0;
         for (index, count) in self.bins.iter().copied().enumerate() {
+            let count = u64::from(count);
             if count > 0 && (seen + count) as f64 >= rank {
                 if index == BINS - 1 {
                     return None;
@@ -88,8 +98,9 @@ impl Histogram {
             samples: self.count,
             p50: self.quantile(0.5),
             p95: self.quantile(0.95),
+            p99: self.quantile(0.99),
             mean: (self.count > 0).then_some(self.sum / self.count as f64),
-            overflow: self.bins[BINS - 1],
+            overflow: u64::from(self.bins[BINS - 1]),
         }
     }
 }
@@ -106,25 +117,35 @@ pub(crate) fn smooth(previous: Option<f64>, sample: Option<f64>, elapsed: f64) -
 struct Bucket {
     tick: u64,
     counts: Counts,
-    histograms: [Histogram; 7],
+    histograms: [Histogram; LATENCY_COUNT],
 }
+
 #[derive(Debug, Default)]
-pub(super) struct Window {
+struct BucketRing {
     buckets: VecDeque<Bucket>,
 }
-impl Window {
-    pub fn expire(&mut self, now: u64) {
+
+impl BucketRing {
+    fn expire(&mut self, now: u64, retention: u64) {
         while self
             .buckets
             .front()
-            .is_some_and(|bucket| bucket.tick + RETENTION <= now)
+            .is_some_and(|bucket| bucket.tick + retention <= now)
         {
             self.buckets.pop_front();
         }
     }
-    pub fn record(&mut self, now: u64, counts: Counts, values: [Option<f64>; 7]) {
-        self.expire(now);
-        let tick = now / BUCKET_SECONDS * BUCKET_SECONDS;
+
+    fn record(
+        &mut self,
+        now: u64,
+        bucket_seconds: u64,
+        retention: u64,
+        counts: Counts,
+        values: [Option<f64>; LATENCY_COUNT],
+    ) {
+        self.expire(now, retention);
+        let tick = now / bucket_seconds * bucket_seconds;
         if self.buckets.back().is_none_or(|bucket| bucket.tick != tick) {
             self.buckets.push_back(Bucket {
                 tick,
@@ -140,18 +161,26 @@ impl Window {
             }
         }
     }
-    pub fn read(&self, now: f64, seconds: u64, created_at: f64) -> (Counts, [Histogram; 7], f64) {
-        // Complete ten-second boundaries avoid counting observations outside the window.
-        let lower = ((now - seconds as f64).max(0.0) / BUCKET_SECONDS as f64).ceil()
-            * BUCKET_SECONDS as f64;
+
+    fn read(
+        &self,
+        now: f64,
+        seconds: u64,
+        bucket_seconds: u64,
+        created_at: f64,
+    ) -> (Counts, [Histogram; LATENCY_COUNT], f64) {
+        // Complete bucket boundaries avoid counting observations outside the requested window.
+        let lower = ((now - seconds as f64).max(0.0) / bucket_seconds as f64).ceil()
+            * bucket_seconds as f64;
         let lower = lower.max(created_at);
         let mut counts = Counts::default();
-        let mut histograms: [Histogram; 7] = std::array::from_fn(|_| Histogram::default());
+        let mut histograms: [Histogram; LATENCY_COUNT] =
+            std::array::from_fn(|_| Histogram::default());
         for bucket in self
             .buckets
             .iter()
             .rev()
-            .take_while(|bucket| (bucket.tick + BUCKET_SECONDS) as f64 > lower)
+            .take_while(|bucket| (bucket.tick + bucket_seconds) as f64 > lower)
         {
             counts.add(bucket.counts);
             for (sum, value) in histograms.iter_mut().zip(&bucket.histograms) {
@@ -159,6 +188,41 @@ impl Window {
             }
         }
         (counts, histograms, (now - lower).max(0.0))
+    }
+}
+
+#[derive(Debug, Default)]
+pub(super) struct Window {
+    fine: BucketRing,
+    coarse: BucketRing,
+}
+
+impl Window {
+    pub fn expire(&mut self, now: u64) {
+        self.fine.expire(now, RETENTION_MEDIUM);
+        self.coarse.expire(now, RETENTION_LONG);
+    }
+
+    pub fn record(&mut self, now: u64, counts: Counts, values: [Option<f64>; LATENCY_COUNT]) {
+        self.fine
+            .record(now, FINE_BUCKET_SECONDS, RETENTION_MEDIUM, counts, values);
+        self.coarse
+            .record(now, COARSE_BUCKET_SECONDS, RETENTION_LONG, counts, values);
+    }
+
+    pub fn read(
+        &self,
+        now: f64,
+        seconds: u64,
+        created_at: f64,
+    ) -> (Counts, [Histogram; LATENCY_COUNT], f64) {
+        if seconds <= RETENTION_MEDIUM {
+            self.fine
+                .read(now, seconds, FINE_BUCKET_SECONDS, created_at)
+        } else {
+            self.coarse
+                .read(now, seconds, COARSE_BUCKET_SECONDS, created_at)
+        }
     }
 }
 
@@ -187,16 +251,22 @@ mod tests {
                     success: 1,
                     ..Counts::default()
                 },
-                [Some(0.1); 7],
+                [Some(0.1); LATENCY_COUNT],
             );
         }
-        assert!(window.buckets.len() <= 90);
+        assert!(window.fine.buckets.len() <= 90);
+        assert!(window.coarse.buckets.len() <= 60);
         let (counts, histograms, seconds) = window.read(1000.0, 60, 0.0);
         assert_eq!(counts.success, 60);
-        assert_eq!(histograms[0].snapshot().samples, 60);
-        assert!((histograms[0].snapshot().p95.unwrap() - 0.1).abs() < 0.025);
+        let snap = histograms[0].snapshot();
+        assert_eq!(snap.samples, 60);
+        assert!((snap.p95.unwrap() - 0.1).abs() < 0.015);
+        assert!((snap.p99.unwrap() - 0.1).abs() < 0.015);
         assert!((seconds - 60.0).abs() < 1e-9);
-        window.expire(1900);
-        assert_eq!(window.read(1900.0, 300, 0.0).0.success, 0);
+        let (hour_counts, _, _) = window.read(1000.0, 3600, 0.0);
+        assert_eq!(hour_counts.success, 1000);
+        window.expire(5000);
+        assert_eq!(window.read(5000.0, 300, 0.0).0.success, 0);
+        assert_eq!(window.read(5000.0, 3600, 0.0).0.success, 0);
     }
 }

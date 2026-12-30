@@ -5,7 +5,7 @@ use std::{
 
 use parking_lot::Mutex;
 
-use super::{Counts, Observability};
+use super::{Counts, Observability, window::LATENCY_COUNT};
 use crate::inference_stats::Usage;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -14,6 +14,13 @@ pub(crate) enum Outcome {
     Failed,
     Cancelled,
     Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FailureKind {
+    Client,
+    Overloaded,
+    Upstream,
 }
 
 #[derive(Debug, Default)]
@@ -25,11 +32,13 @@ struct Pending {
     status: Option<u16>,
     streaming: bool,
     upstream: Option<Outcome>,
+    failure_kind: Option<FailureKind>,
     first_output: Option<Duration>,
     last_output: Option<Duration>,
     upstream_ttft: Option<Duration>,
     ingress: Duration,
     queue: Duration,
+    tokenization: Option<Duration>,
     waiting: Option<(bool, Instant)>,
     usage: Usage,
     tpot: Option<f64>,
@@ -56,7 +65,7 @@ impl Observation {
                 started: 1,
                 ..Counts::default()
             },
-            [None; 7],
+            [None; LATENCY_COUNT],
         );
         Arc::new(Self {
             hub,
@@ -85,7 +94,7 @@ impl Observation {
                     started: 1,
                     ..Counts::default()
                 },
-                [None; 7],
+                [None; LATENCY_COUNT],
             );
         }
     }
@@ -97,6 +106,7 @@ impl Observation {
         }
         pending.node = Some((node.to_owned(), instance));
         pending.upstream = None;
+        pending.failure_kind = None;
         pending.usage = Usage::default();
         self.hub.record(
             None,
@@ -106,10 +116,14 @@ impl Observation {
                 started: 1,
                 ..Counts::default()
             },
-            [None; 7],
+            [None; LATENCY_COUNT],
         );
     }
+    #[cfg(test)]
     pub(crate) fn retry(&self) {
+        self.retry_with_kind(FailureKind::Upstream);
+    }
+    pub(crate) fn retry_with_kind(&self, kind: FailureKind) {
         let mut pending = self.pending.lock();
         pending.retried = true;
         let failed_node = pending.node.take();
@@ -121,21 +135,23 @@ impl Observation {
                 retries: 1,
                 ..Counts::default()
             },
-            [None; 7],
+            [None; LATENCY_COUNT],
         );
+        let mut node_counts = Counts {
+            failed: 1,
+            retries: 1,
+            generation_requests: u64::from(pending.generating),
+            ..Counts::default()
+        };
+        apply_failure_kind(&mut node_counts, kind);
         self.hub.record(
             None,
             failed_node
                 .as_ref()
                 .map(|(id, instance)| (id.as_str(), *instance)),
             false,
-            Counts {
-                failed: 1,
-                retries: 1,
-                generation_requests: u64::from(pending.generating),
-                ..Counts::default()
-            },
-            [None; 7],
+            node_counts,
+            [None; LATENCY_COUNT],
         );
     }
     pub(crate) fn ingress(&self, duration: Duration) {
@@ -147,6 +163,10 @@ impl Observation {
         let mut pending = self.pending.lock();
         pending.queue += duration;
         pending.waiting = None;
+    }
+    pub(crate) fn tokenization(&self, duration: Duration) {
+        let mut pending = self.pending.lock();
+        pending.tokenization = Some(pending.tokenization.unwrap_or_default() + duration);
     }
     pub(crate) fn wait_started(&self, ingress: bool) {
         self.pending.lock().waiting = Some((ingress, Instant::now()));
@@ -160,12 +180,13 @@ impl Observation {
             2
         });
     }
-    pub(crate) fn first_generation(&self, upstream_elapsed: Duration) {
+    pub(crate) fn first_generation(&self, upstream_elapsed: Duration) -> Duration {
         let elapsed = self.started.elapsed();
         let mut pending = self.pending.lock();
-        pending.first_output.get_or_insert(elapsed);
+        let first = *pending.first_output.get_or_insert(elapsed);
         pending.upstream_ttft.get_or_insert(upstream_elapsed);
         pending.last_output = Some(elapsed);
+        first
     }
     pub(crate) fn elapsed_since_start(&self) -> Duration {
         self.started.elapsed()
@@ -177,12 +198,15 @@ impl Observation {
         tpot: Option<f64>,
         generations: usize,
         last_output: Option<Duration>,
-    ) {
+    ) -> Option<f64> {
         let mut pending = self.pending.lock();
         if let Some(last) = last_output {
             pending.last_output = Some(last);
         }
         pending.upstream = Some(outcome);
+        if outcome == Outcome::Failed {
+            pending.failure_kind.get_or_insert(FailureKind::Upstream);
+        }
         pending.usage = usage;
         pending.tpot = tpot.filter(|value| value.is_finite() && *value > 0.0);
         pending.tpot_reported = pending.tpot.is_some();
@@ -198,9 +222,15 @@ impl Observation {
         {
             pending.tpot = Some(last.saturating_sub(first).as_secs_f64() / (tokens - 1) as f64);
         }
+        pending.tpot
     }
     pub(crate) fn failed(&self) {
-        self.pending.lock().upstream = Some(Outcome::Failed);
+        let mut pending = self.pending.lock();
+        pending.upstream = Some(Outcome::Failed);
+        pending.failure_kind.get_or_insert(FailureKind::Upstream);
+    }
+    pub(crate) fn failure_kind(&self, kind: FailureKind) {
+        self.pending.lock().failure_kind = Some(kind);
     }
     pub(crate) fn headers(&self, status: u16, streaming: bool) {
         let mut pending = self.pending.lock();
@@ -251,7 +281,13 @@ impl Observation {
         };
         match outcome {
             Outcome::Success => counts.success = 1,
-            Outcome::Failed => counts.failed = 1,
+            Outcome::Failed => {
+                counts.failed = 1;
+                let kind = pending
+                    .failure_kind
+                    .unwrap_or_else(|| infer_failure_kind(pending.status, pending.node.is_some()));
+                apply_failure_kind(&mut counts, kind);
+            }
             Outcome::Cancelled => counts.cancelled = 1,
             Outcome::Unknown => counts.unknown = 1,
         }
@@ -275,10 +311,28 @@ impl Observation {
                 Some(self.started.elapsed().as_secs_f64()),
                 Some(pending.ingress.as_secs_f64()),
                 Some(pending.queue.as_secs_f64()),
+                pending.tokenization.map(|duration| duration.as_secs_f64()),
                 pending.tpot,
                 pending.tpot.map(f64::recip),
             ],
         );
+    }
+}
+
+fn infer_failure_kind(status: Option<u16>, had_node: bool) -> FailureKind {
+    match status {
+        Some(429) => FailureKind::Overloaded,
+        Some(503) if !had_node => FailureKind::Overloaded,
+        Some(400..=499) => FailureKind::Client,
+        _ => FailureKind::Upstream,
+    }
+}
+
+const fn apply_failure_kind(counts: &mut Counts, kind: FailureKind) {
+    match kind {
+        FailureKind::Client => counts.failed_client = 1,
+        FailureKind::Overloaded => counts.failed_overloaded = 1,
+        FailureKind::Upstream => counts.failed_upstream = 1,
     }
 }
 

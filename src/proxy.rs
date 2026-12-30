@@ -117,6 +117,9 @@ pub async fn proxy(
     {
         Ok(body) => body,
         Err(error) => {
+            if let Some(telemetry) = &telemetry {
+                telemetry.failure_kind(error.failure_kind());
+            }
             if let Some(log) = &observation {
                 log.error("request_body", error.code());
             }
@@ -138,14 +141,17 @@ pub async fn proxy(
         headers,
         body,
         observation.clone(),
-        telemetry,
+        telemetry.clone(),
         admission,
     )
     .await;
-    if let Err(error) = &result
-        && let Some(log) = &observation
-    {
-        log.error("proxy", error.code());
+    if let Err(error) = &result {
+        if let Some(telemetry) = &telemetry {
+            telemetry.failure_kind(error.failure_kind());
+        }
+        if let Some(log) = &observation {
+            log.error("proxy", error.code());
+        }
     }
     result.unwrap_or_else(|error| error_response(error, is_anthropic, &gateway_request_id))
 }
@@ -292,6 +298,9 @@ async fn proxy_inner(
         state
             .metrics
             .tokenization(tokenization.outcome, tokenization.elapsed);
+        if let Some(telemetry) = &telemetry {
+            telemetry.tokenization(tokenization.elapsed);
+        }
         if let Some(log) = &observation {
             log.timing("tokenization", micros(tokenization.elapsed));
             log.event(tokenization.outcome);

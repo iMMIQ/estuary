@@ -294,14 +294,14 @@ pub(super) async fn observability(
     } else {
         &query.scope
     };
-    if ![60, 300, 900].contains(&seconds)
+    if ![60, 300, 900, 3600].contains(&seconds)
         || !["fleet", "node", "model"].contains(&scope)
         || query.id.len() > 1024
         || (scope != "fleet" && query.id.is_empty())
     {
         return Err(AdminError::bad_request(
             "invalid_observability_query",
-            "Use scope fleet/node/model and window 60/300/900 seconds",
+            "Use scope fleet/node/model and window 60/300/900/3600 seconds",
         ));
     }
     Ok(no_store_json(

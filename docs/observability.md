@@ -2,18 +2,25 @@
 
 [Documentation Index](README.md) | [API & Clients](api.md) | [Session Logging](session-logging.md)
 
-Estuary maintains process-local operational telemetry for the embedded dashboard, `GET /admin/api/observability`, and OpenMetrics `GET /metrics`. Collection is always active, never reads session-log SQLite tables, and never stores prompt or response content.
+Estuary maintains process-local operational telemetry for the embedded dashboard (`Overview`, dedicated `Metrics` view, and per-node `Metrics` tab), `GET /admin/api/observability`, and OpenMetrics `GET /metrics`. Collection is always active, never reads session-log SQLite tables, and never stores prompt or response content.
 
-## Sampling, Smoothing & History
+## Sampling, Smoothing & Multi-Resolution History
 
 - **Server-side 1-second sampler**: Independently of browser connections, Estuary samples counters every second using the monotonic clock.
-- **Rate variants**: Each throughput rate reports:
-  - `raw`: counter delta divided by actual monotonic elapsed seconds;
-  - `smoothed`: time-aware EWMA with a 10-second half-life (gateway scopes start from a known `0.0` baseline to avoid cold-start spikes; engine rates warm up from the first valid delta);
-  - `mean_60s`: trailing 60-second average.
-- **Windowed distributions (`1m` / `5m` / `15m`)**: Counters and histograms are stored in 10-second buckets (up to 90 buckets per scope). Once a full window exists, the oldest partial bucket is excluded, so `observed_seconds` may be up to 10 seconds shorter than the requested window.
-- **15-minute history charts**: Retains up to 180 five-second points (`900` seconds). Each point stores smoothed rates, rolling 5-minute `ttft_p95` and `queue_p95`, live pressure, and sampled peaks (`output`, `active`, `queued`, `waiting`, `kv_usage`). In-flight `active` peaks also track every request start/completion between ticks so sub-second bursts remain visible. A backward wall-clock jump clears chart history.
-- **Histograms**: 80 fixed bins (`0`, geometric boundaries starting at `0.0005` multiplying by `1.25`, and `+Inf` overflow). Units are seconds except `generation_rate` (tokens/s). Quantiles (`p50`, `p95`) are interpolated and return `null` if the rank falls in the overflow bin.
+- **Rate variants**:
+  - `rates`: real-time throughput (`raw`, 10-second half-life EWMA `smoothed`, trailing `mean_60s`). Gateway scopes start from a known `0.0` baseline to avoid cold-start spikes; engine rates warm up from the first valid delta.
+  - `window_rates`: exact average `incoming`, `completed`, `input`, and `output` rates over the selected time window (`observed_seconds`).
+- **Windowed distributions (`1m` / `5m` / `15m` / `1h`)**:
+  - `1m`, `5m`, and `15m` aggregate from 10-second buckets (up to 90 buckets per scope).
+  - `1h` aggregates from 60-second buckets (up to 60 buckets per scope).
+  - Complete bucket boundaries exclude partial oldest buckets, so `observed_seconds` may be up to one bucket shorter than the requested window.
+- **Multi-resolution chart history** (chart x-axis and KPI summaries stay aligned with the selected window):
+  - `1m`: 1-second step, up to 60 points (rolling 30-second latency quantiles).
+  - `5m`: 5-second step, up to 60 points sliced from the 15-minute ring (rolling 60-second latency quantiles).
+  - `15m`: 5-second step, up to 180 points (rolling 60-second latency quantiles).
+  - `1h`: 15-second step, up to 240 points (rolling 60-second latency quantiles).
+  - Each point records smoothed rates, `latency` (`ttft_p50`, `ttft_p95`, `ttft_p99`, `upstream_ttft_p95`, `queue_p95`, `tpot_p50`, `tpot_p95`), per-step `events` (`success`, `failed` + breakdown, `cancelled`, `unknown`, `retries`, `route_exact/approximate/none`), `cache_hit_ratio`, live `pressure` (including fleet `kv_usage_avg` and pending prefill/decode tokens), `engine` telemetry, and sampled `peaks`. In-flight `active` peaks also track every request start/completion between ticks. A backward wall-clock jump clears chart history.
+- **Histograms**: 124 fixed bins (`0`, geometric boundaries starting at `0.0005` multiplying by `1.15`, and `+Inf` overflow). Units are seconds except `generation_rate` (tokens/s). Quantiles (`p50`, `p95`, `p99`) are interpolated and return `null` if the rank falls in the overflow bin.
 - **Dashboard refresh**: The UI refreshes via `/admin/api/events` SSE notifications on config changes plus 5-second polling when visible (pausing in hidden tabs and backing off exponentially on failure while marking stale data).
 
 ## Metric Definitions
@@ -22,27 +29,28 @@ Primary gateway request telemetry covers `POST` to `/v1/chat/completions`, `/v1/
 
 | Metric | Definition |
 | --- | --- |
-| Incoming / completed req/s | Logical downstream request starts / final successes. |
+| Incoming / completed req/s | Logical downstream request starts / final successes (`window_rates` for selected window; `rates` for EWMA). |
 | Gateway input / output tok/s | Upstream-reported token usage booked at downstream completion or cancellation (can lag live engine generation). |
-| Gateway TTFT (`ttft`) | Gateway receipt to first observed text, reasoning, or tool generation event. Includes admission and routing wait; excludes final hop to client. Streaming only. |
+| Gateway TTFT (`ttft`) | Gateway receipt to first observed text, reasoning, or tool generation event (`p50`, `p95`, `p99`). Includes admission, routing queue, and tokenization wait; excludes final hop to client. Streaming only. |
 | Upstream TTFT (`upstream_ttft`) | Upstream attempt dispatch to first observed generation event. Streaming only. |
 | Full response lifetime (`duration`) | Gateway receipt until downstream body is exhausted or dropped (includes failures and cancellations). |
 | Admission wait (`ingress`) | Time waiting for ingress count/byte admission (including cancellations while waiting). |
 | Routing wait (`queue`) | Time selecting a node or waiting for node concurrency permits, summed across attempts. |
+| Tokenization wait (`tokenization`) | Time deciding, caching, or requesting exact routing tokenization. |
 | TPOT / generation speed (`tpot`, `generation_rate`) | Provider mean ITL when reported; otherwise first-to-last generation time divided by `(output_tokens - 1)` for single completions (`generation_rate = 1 / tpot`). SSE chunks are never counted as tokens. |
 | In-flight requests (`active`) | Started minus finalized requests (covers ingress wait through response delivery). |
 | Occupied upstream slots (`upstream_active`) | Active node concurrency leases (excludes ingress wait). |
-| Outcome ratios | `success`, `failed`, `cancelled`, `unknown` each divided by total finalized outcomes in the window. |
+| Outcome ratios & failure causes | `success`, `failed`, `cancelled`, `unknown` divided by finalized outcomes. Failures split into `failed_client` (4xx), `failed_overloaded` (429 / gateway 503 overload), and `failed_upstream` (upstream 5xx, transport errors, timeouts, stream errors). |
 | Retries | Total retry attempts plus fraction of finalized logical requests that retried at least once. |
 | Output usage coverage | Completed generation requests with reported output tokens divided by all completed generation requests. |
 | Gateway cached-token ratio | Reported `cached_tokens / input_tokens` across requests reporting both. |
-| Exact / approximate routing matches | Routing affinity decisions, independent of actual upstream KV hit rates. |
+| Exact / approximate routing matches | Routing affinity decisions (`route_exact`, `route_approximate`, `route_none`), independent of actual upstream KV hit rates. |
 
 **Streaming outcomes**: HTTP `200` alone does not establish success. Recognized terminal events mark `success`, explicit stream errors mark `failed`, downstream drops mark `cancelled`, and unrecognized EOF marks `unknown`. Gateway/model scopes count logical requests once; node scopes count attempts (including failed attempts before retry), attributing final latency and usage to the final node.
 
 ### Engine Telemetry (`vllm` / `orinfer`) & Missing Data
 
-The upstream engine section reflects **all traffic processed by telemetry-enabled engines (`vllm` and `orinfer`)**, including traffic bypassing Estuary. It aggregates per-series counter deltas before summing across nodes and scopes counter resets to the affected counter kind (for example on an engine restart detected via version or `instance_id` change) without spiking throughput or clearing unrelated 60-second history. Fleet KV-cache usage is the maximum across fresh reporting nodes.
+The upstream engine section reflects **all traffic processed by telemetry-enabled engines (`vllm` and `orinfer`)**, including traffic bypassing Estuary. It aggregates per-series counter deltas before summing across nodes and scopes counter resets to the affected counter kind (for example on an engine restart detected via version or `instance_id` change) without spiking throughput or clearing unrelated 60-second history. Fleet KV-cache usage reports both `kv_usage` (maximum across fresh reporting nodes) and `kv_usage_avg` (mean across fresh reporting nodes).
 
 - `null` means unavailable, unsupported, stale, resetting, or not yet sampled (never fabricated as `0`).
 - Valid idle observations report `0` and decay EWMA toward zero.
@@ -56,7 +64,7 @@ The upstream engine section reflects **all traffic processed by telemetry-enable
 | --- | --- | --- |
 | `scope` | `fleet`, `node`, `model` | `fleet` |
 | `id` | Node ID or public model name (required when `scope != fleet`, max 1024 bytes) | `""` |
-| `window` | `60`, `300`, `900` (seconds) | `300` |
+| `window` | `60`, `300`, `900`, `3600` (seconds) | `300` |
 
 ```bash
 curl -H "Authorization: Bearer $ESTUARY_ADMIN_TOKEN" \
@@ -82,6 +90,8 @@ Invalid `scope` or `window` returns `400`. Unknown node/model IDs return `200` w
 
 ### Node State, Workload & Provider Gauges
 
+Engine telemetry gauges (`node_upstream_running`, `node_upstream_waiting`, `node_kv_cache_usage_ratio`, `node_prefix_cache_hit_ratio`, `node_preemptions_per_minute`) are emitted only for telemetry-enabled nodes (`vllm` / `orinfer`) with fresh samples and omitted otherwise rather than emitting fabricated zeros.
+
 | Metric | Type | Labels | Meaning |
 | --- | --- | --- | --- |
 | `estuary_node_active` | Gauge | `node` | Current in-flight leases on the node. |
@@ -94,7 +104,9 @@ Invalid `scope` or `window` returns `400`. Unknown node/model IDs return `200` w
 | `estuary_node_provider_state` | Gauge | `node` | `0=generic`, `1=checking`, `2=ready`, `3=incompatible`. |
 | `estuary_node_upstream_running` | Gauge | `node` | Latest fresh upstream (`vllm` / `orinfer`) running-request count. |
 | `estuary_node_upstream_waiting` | Gauge | `node` | Latest fresh upstream (`vllm` / `orinfer`) waiting-request count. |
-| `estuary_node_kv_cache_usage_ratio` | Gauge | `node` | Latest upstream (`vllm` / `orinfer`) KV-cache utilization ratio (`0.0`–`1.0`). |
+| `estuary_node_kv_cache_usage_ratio` | Gauge | `node` | Latest fresh upstream (`vllm` / `orinfer`) KV-cache utilization ratio (`0.0`–`1.0`). |
+| `estuary_node_prefix_cache_hit_ratio` | Gauge | `node` | Latest fresh upstream 1-minute prefix cache hit ratio (`0.0`–`1.0`). |
+| `estuary_node_preemptions_per_minute` | Gauge | `node` | Latest fresh upstream preemptions (or Orinfer admission deferrals) per minute. |
 | `estuary_node_exact_kv_blocks` | Gauge | `node` | Blocks tracked in the node's exact KV directory. |
 | `estuary_node_exact_kv_bytes` | Gauge | `node` | Accounted memory bytes of the node's exact KV directory. |
 | `estuary_node_exact_kv_ready` | Gauge | `node` | `1` if the node's exact KV directory is synced; else `0`. |
@@ -115,18 +127,21 @@ Invalid `scope` or `window` returns `400`. Unknown node/model IDs return `200` w
 | Metric | Type | Meaning |
 | --- | --- | --- |
 | `estuary_request_duration_seconds` | Histogram | Admission to response creation (includes full body for buffered responses). |
+| `estuary_ingress_wait_seconds` | Histogram | Time waiting for ingress admission capacity. |
 | `estuary_queue_duration_seconds` | Histogram | Time selecting or waiting for upstream capacity. |
 | `estuary_tokenization_duration_seconds` | Histogram | Time spent deciding, caching, or requesting exact routing tokenization. |
 | `estuary_prefix_match_chars` | Histogram | Selected approximate matched prefix length in canonical characters. |
 | `estuary_prefix_match_tokens` | Histogram | Selected exact vLLM matched prefix length in tokens. |
 | `estuary_upstream_first_token_duration_seconds` | Histogram | Upstream dispatch to first observed generation event. |
+| `estuary_gateway_ttft_seconds` | Histogram | Gateway receipt to first observed generation event (streaming). |
+| `estuary_tpot_seconds` | Histogram | Time per output token (provider mean ITL or estimated single-generation interval). |
 | `estuary_inference_input_tokens` | Histogram | Reported input tokens on completed requests. |
 | `estuary_inference_cached_tokens` | Histogram | Reported cached input tokens on completed requests. |
 | `estuary_inference_output_tokens` | Histogram | Reported output tokens on completed requests. |
 
 ### Scoped Gateway Counters
 
-All carry labels `{scope, name}` where `scope` is `fleet`, `node`, or `model` (bounded by `ESTUARY_OBSERVABILITY_MAX_SCOPES`):
+All carry labels `{scope, name}` where `scope` is `fleet`, `node`, or `model` (bounded by `ESTUARY_OBSERVABILITY_MAX_SCOPES`). Retired nodes are pruned from `/metrics`.
 
 - `estuary_gateway_started_total`
 - `estuary_gateway_success_total`

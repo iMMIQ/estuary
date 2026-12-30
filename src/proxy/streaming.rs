@@ -467,14 +467,15 @@ impl BodyGuard {
     fn report_telemetry(&self, outcome: Outcome) {
         if let Some(lease) = &self.lease
             && let Some(telemetry) = &lease.observation
-        {
-            telemetry.upstream(
+            && let Some(tpot) = telemetry.upstream(
                 outcome,
                 self.observation.usage,
                 self.observation.provider_timings.mean_itl_seconds(),
                 lease.generations(),
                 self.last_generation_elapsed,
-            );
+            )
+        {
+            self.metrics.observe_tpot(tpot);
         }
     }
 
@@ -517,7 +518,8 @@ impl BodyGuard {
         {
             if !self.first_generation_recorded {
                 self.first_generation_recorded = true;
-                telemetry.first_generation(self.upstream_started.elapsed());
+                let gateway_ttft = telemetry.first_generation(self.upstream_started.elapsed());
+                self.metrics.observe_gateway_ttft(gateway_ttft);
             }
             self.last_generation_elapsed = Some(telemetry.elapsed_since_start());
         }

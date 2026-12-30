@@ -25,6 +25,9 @@ counters!(
     started,
     success,
     failed,
+    failed_client,
+    failed_overloaded,
+    failed_upstream,
     cancelled,
     unknown,
     retries,
@@ -56,6 +59,7 @@ pub struct Distribution {
     pub samples: u64,
     pub p50: Option<f64>,
     pub p95: Option<f64>,
+    pub p99: Option<f64>,
     pub mean: Option<f64>,
     pub overflow: u64,
 }
@@ -77,6 +81,15 @@ pub struct Rates {
     pub output: Rate,
 }
 
+#[derive(Clone, Copy, Debug, Default, Serialize)]
+#[cfg_attr(feature = "config-contract", derive(ts_rs::TS))]
+pub struct WindowRates {
+    pub incoming: Option<f64>,
+    pub completed: Option<f64>,
+    pub input: Option<f64>,
+    pub output: Option<f64>,
+}
+
 #[derive(Clone, Debug, Default, Serialize)]
 #[cfg_attr(feature = "config-contract", derive(ts_rs::TS))]
 pub struct Pressure {
@@ -88,12 +101,65 @@ pub struct Pressure {
     pub buffer_waiters: usize,
     pub buffer_bytes: usize,
     pub buffer_limit: usize,
+    pub pending_prefill_tokens: usize,
+    pub pending_decode_tokens: usize,
     pub running: Option<usize>,
     pub waiting: Option<usize>,
     pub kv_usage: Option<f64>,
+    pub kv_usage_avg: Option<f64>,
     pub fresh_nodes: usize,
     pub provider_nodes: usize,
+    pub vllm_nodes: usize,
+    pub orinfer_nodes: usize,
     pub telemetry_age_ms: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize)]
+#[cfg_attr(feature = "config-contract", derive(ts_rs::TS))]
+pub struct PointLatency {
+    pub ttft_p50: Option<f64>,
+    pub ttft_p95: Option<f64>,
+    pub ttft_p99: Option<f64>,
+    pub upstream_ttft_p95: Option<f64>,
+    pub queue_p95: Option<f64>,
+    pub tpot_p50: Option<f64>,
+    pub tpot_p95: Option<f64>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize)]
+#[cfg_attr(feature = "config-contract", derive(ts_rs::TS))]
+pub struct PointEvents {
+    pub success: u64,
+    pub failed: u64,
+    pub failed_client: u64,
+    pub failed_overloaded: u64,
+    pub failed_upstream: u64,
+    pub cancelled: u64,
+    pub unknown: u64,
+    pub retries: u64,
+    pub route_exact: u64,
+    pub route_approximate: u64,
+    pub route_none: u64,
+}
+
+impl PointEvents {
+    pub fn add_delta(&mut self, delta: Counts) {
+        self.success = self.success.saturating_add(delta.success);
+        self.failed = self.failed.saturating_add(delta.failed);
+        self.failed_client = self.failed_client.saturating_add(delta.failed_client);
+        self.failed_overloaded = self
+            .failed_overloaded
+            .saturating_add(delta.failed_overloaded);
+        self.failed_upstream = self.failed_upstream.saturating_add(delta.failed_upstream);
+        self.cancelled = self.cancelled.saturating_add(delta.cancelled);
+        self.unknown = self.unknown.saturating_add(delta.unknown);
+        self.retries = self.retries.saturating_add(delta.retries);
+        self.route_exact = self.route_exact.saturating_add(delta.route_exact);
+        self.route_approximate = self
+            .route_approximate
+            .saturating_add(delta.route_approximate);
+        self.route_none = self.route_none.saturating_add(delta.route_none);
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -102,6 +168,9 @@ pub struct Point {
     pub peaks: Peaks,
     pub at_unix_ms: u64,
     pub rates: Rates,
+    pub latency: PointLatency,
+    pub events: PointEvents,
+    pub cache_hit_ratio: Option<f64>,
     pub ttft_p95: Option<f64>,
     pub queue_p95: Option<f64>,
     pub pressure: Pressure,
@@ -160,10 +229,11 @@ pub struct ScopeSnapshot {
     pub window: Counts,
     pub observed_seconds: f64,
     pub rates: Rates,
+    pub window_rates: WindowRates,
     #[cfg_attr(
         feature = "config-contract",
         ts(
-            type = "Record<\"ttft\" | \"upstream_ttft\" | \"duration\" | \"ingress\" | \"queue\" | \"tpot\" | \"generation_rate\", Distribution>"
+            type = "Record<\"ttft\" | \"upstream_ttft\" | \"duration\" | \"ingress\" | \"queue\" | \"tokenization\" | \"tpot\" | \"generation_rate\", Distribution>"
         )
     )]
     pub latency: BTreeMap<&'static str, Distribution>,

@@ -11,7 +11,8 @@ use estuary_contract::{
         CircuitState, EngineTelemetry, HealthState, LifecycleState, NodeSnapshot, ProviderState,
     },
     observability::{
-        Counts, Distribution, Peaks, Point, Pressure, Rate, Rates, ScopeSnapshot, Snapshot,
+        Counts, Distribution, Peaks, Point, PointEvents, PointLatency, Pressure, Rate, Rates,
+        ScopeSnapshot, Snapshot, WindowRates,
     },
     session_log::{
         AttemptRecord, LogEvent, LogStatus, PayloadDetail, RequestDetail, RequestPage,
@@ -61,8 +62,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         Distribution,
         Rate,
         Rates,
+        WindowRates,
         Pressure,
         Peaks,
+        PointLatency,
+        PointEvents,
         Point,
         ScopeSnapshot,
         Snapshot,

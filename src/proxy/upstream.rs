@@ -238,6 +238,16 @@ pub(super) async fn proxy_with_retries(
             "upstream selected"
         );
         if !status.is_success() {
+            if let Some(telemetry) = &request.telemetry {
+                let kind = if status == StatusCode::TOO_MANY_REQUESTS {
+                    crate::observability::FailureKind::Overloaded
+                } else if status.is_client_error() {
+                    crate::observability::FailureKind::Client
+                } else {
+                    crate::observability::FailureKind::Upstream
+                };
+                telemetry.failure_kind(kind);
+            }
             if let Some(admission) = &request.admission {
                 admission.release_bytes();
             }
@@ -364,7 +374,12 @@ fn try_retry(
         return false;
     }
     if let Some(telemetry) = &request.telemetry {
-        telemetry.retry();
+        let kind = if retry_reason == "429" {
+            crate::observability::FailureKind::Overloaded
+        } else {
+            crate::observability::FailureKind::Upstream
+        };
+        telemetry.retry_with_kind(kind);
     }
     state.metrics.retry(node_id, retry_reason);
     excluded.insert(node_id.to_owned());

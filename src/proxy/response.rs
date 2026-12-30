@@ -95,14 +95,16 @@ pub(super) async fn buffered_success_response(
         ctx.lease.record_output_tokens(tokens);
     }
     ctx.state.metrics.observe_usage(usage);
-    if let Some(telemetry) = &ctx.lease.observation {
-        telemetry.upstream(
+    if let Some(telemetry) = &ctx.lease.observation
+        && let Some(tpot) = telemetry.upstream(
             crate::observability::Outcome::Success,
             usage,
             provider_timings.mean_itl_seconds(),
             ctx.lease.generations(),
             None,
-        );
+        )
+    {
+        ctx.state.metrics.observe_tpot(tpot);
     }
     if let Some(log) = log_attempt.as_mut() {
         log.update(|attempt| {

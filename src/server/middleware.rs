@@ -364,17 +364,19 @@ pub(super) async fn admit_public_request(
     let handle = IngressAdmissionHandle::new(admission);
     let _drop_guard = AdmissionDropGuard(handle.clone());
     request.extensions_mut().insert(handle);
+    let ingress_elapsed = started.elapsed();
+    state.metrics.observe_ingress_wait(ingress_elapsed);
     if let Some(telemetry) = request
         .extensions()
         .get::<Arc<crate::observability::Observation>>()
     {
-        telemetry.ingress(started.elapsed());
+        telemetry.ingress(ingress_elapsed);
     }
     if let Some(log) = request
         .extensions()
         .get::<Arc<crate::session_log::Observation>>()
     {
-        log.timing("ingress_wait", micros(started.elapsed()));
+        log.timing("ingress_wait", micros(ingress_elapsed));
     }
     next.run(request).await
 }

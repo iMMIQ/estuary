@@ -34,6 +34,9 @@ fn final_outcomes_are_independent_of_logging_and_http_success() {
     assert_eq!(snapshot.fleet.total.started, 5);
     assert_eq!(snapshot.fleet.total.success, 1);
     assert_eq!(snapshot.fleet.total.failed, 2);
+    assert_eq!(snapshot.fleet.total.failed_client, 1);
+    assert_eq!(snapshot.fleet.total.failed_upstream, 1);
+    assert_eq!(snapshot.fleet.total.failed_overloaded, 0);
     assert_eq!(snapshot.fleet.total.cancelled, 1);
     assert_eq!(snapshot.fleet.total.unknown, 1);
     assert_eq!(snapshot.selected.unwrap().total.started, 5);
@@ -83,10 +86,12 @@ fn histories_and_dimensions_remain_bounded() {
         drop(delivery);
     }
     let mut fleet = hub.fleet.lock();
-    for tick in 1..1200 {
+    for tick in 1..4000 {
         fleet.sample(f64::from(tick), u64::try_from(tick).unwrap() * 1000);
     }
-    assert!(fleet.history.len() <= 180);
+    assert!(fleet.history_short.points.len() <= 60);
+    assert!(fleet.history_medium.points.len() <= 180);
+    assert!(fleet.history_long.points.len() <= 240);
     drop(fleet);
     let snapshot = hub.snapshot("fleet", "", 300);
     assert_eq!(snapshot.models.len(), MAX_SCOPES_PER_KIND);
@@ -107,11 +112,12 @@ fn merged_percentiles_weight_observations_and_metrics_escape_labels() {
                 success: 1,
                 ..Counts::default()
             },
-            [Some(if index == 99 { 10.0 } else { 0.1 }); 7],
+            [Some(if index == 99 { 10.0 } else { 0.1 }); LATENCY_COUNT],
         );
     }
     let snapshot = hub.snapshot("fleet", "", 300);
     assert!(snapshot.fleet.latency["ttft"].p95.unwrap() < 0.2);
+    assert!(snapshot.fleet.latency["ttft"].p99.unwrap() < 0.2);
     let scheduler =
         crate::scheduler::Scheduler::new(Vec::new(), crate::config::RoutingConfig::default());
     let encoded = crate::metrics::Metrics::new()
@@ -197,10 +203,11 @@ fn short_requests_preserve_peak_inflight_and_missing_usage_stays_unknown() {
     let mut fleet = hub.fleet.lock();
     fleet.sample(1.0, 1000);
     assert_eq!(fleet.pressure.active, 0);
-    assert_eq!(fleet.history.back().unwrap().peaks.active, 4);
+    assert_eq!(fleet.history_medium.points.back().unwrap().peaks.active, 4);
+    assert_eq!(fleet.history_short.points.back().unwrap().peaks.active, 4);
     assert_eq!(fleet.rates.output.raw, None);
     fleet.sample(2.0, 2000);
-    assert_eq!(fleet.history.back().unwrap().peaks.active, 4);
+    assert_eq!(fleet.history_medium.points.back().unwrap().peaks.active, 4);
 }
 
 #[test]
@@ -213,8 +220,8 @@ fn first_burst_uses_the_known_zero_baseline_for_new_scopes() {
         success: 100,
         ..Counts::default()
     };
-    fleet.record(0, burst, [None; 7]);
-    model.record(0, burst, [None; 7]);
+    fleet.record(0, burst, [None; LATENCY_COUNT]);
+    model.record(0, burst, [None; LATENCY_COUNT]);
     fleet.sample(1.0, 1000);
     model.sample(1.0, 1000);
     assert_eq!(
@@ -275,4 +282,31 @@ fn sync_and_retire_node_immediately_update_instance_and_retirement_state() {
     hub.retire_node("node-sync");
     let retired = hub.snapshot("node", "node-sync", 300).selected.unwrap();
     assert!(retired.retired);
+}
+
+#[test]
+fn failure_kinds_tokenization_and_multi_resolution_windows_work() {
+    let hub = Observability::new();
+    let overloaded = hub.begin();
+    overloaded.failure_kind(FailureKind::Overloaded);
+    overloaded.headers(503, false);
+    overloaded.tokenization(Duration::from_millis(12));
+    drop(Delivery::new(overloaded));
+
+    let client_err = hub.begin();
+    client_err.headers(400, false);
+    drop(Delivery::new(client_err));
+
+    let minute_snap = hub.snapshot("fleet", "", 60);
+    assert_eq!(minute_snap.step_seconds, 1);
+    assert_eq!(minute_snap.retention_seconds, 60);
+    assert_eq!(minute_snap.fleet.total.failed, 2);
+    assert_eq!(minute_snap.fleet.total.failed_overloaded, 1);
+    assert_eq!(minute_snap.fleet.total.failed_client, 1);
+    assert_eq!(minute_snap.fleet.total.failed_upstream, 0);
+    assert_eq!(minute_snap.fleet.latency["tokenization"].samples, 1);
+
+    let hour_snap = hub.snapshot("fleet", "", 3600);
+    assert_eq!(hour_snap.step_seconds, 15);
+    assert_eq!(hour_snap.retention_seconds, 3600);
 }

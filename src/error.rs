@@ -93,6 +93,30 @@ impl GatewayError {
             _ => None,
         }
     }
+
+    pub(crate) fn failure_kind(&self) -> crate::observability::FailureKind {
+        use crate::observability::FailureKind;
+        match self {
+            Self::RateLimited { .. } | Self::NoHealthyNode(_) | Self::UpstreamStatus(429) => {
+                FailureKind::Overloaded
+            }
+            Self::InvalidJson
+            | Self::MissingModel
+            | Self::UnknownModel(_)
+            | Self::PayloadTooLarge
+            | Self::RequestTimeout
+            | Self::UnsupportedFeature(_)
+            | Self::InvalidRequest(_)
+            | Self::RouteNotFound
+            | Self::Unauthorized
+            | Self::UpstreamStatus(400..=499) => FailureKind::Client,
+            Self::UpstreamStatus(_)
+            | Self::UpstreamTimeout
+            | Self::InvalidUpstreamResponse
+            | Self::Upstream(_)
+            | Self::Internal => FailureKind::Upstream,
+        }
+    }
 }
 
 #[derive(Serialize)]

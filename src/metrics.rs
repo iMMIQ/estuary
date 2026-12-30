@@ -71,6 +71,8 @@ pub struct Metrics {
     node_upstream_running: Family<NodeLabels, Gauge>,
     node_upstream_waiting: Family<NodeLabels, Gauge>,
     node_kv_cache_usage: Family<NodeLabels, Gauge<f64, AtomicU64>>,
+    node_prefix_cache_hit_ratio: Family<NodeLabels, Gauge<f64, AtomicU64>>,
+    node_preemptions_per_minute: Family<NodeLabels, Gauge<f64, AtomicU64>>,
     node_exact_kv_blocks: Family<NodeLabels, Gauge>,
     node_exact_kv_bytes: Family<NodeLabels, Gauge>,
     node_exact_kv_ready: Family<NodeLabels, Gauge>,
@@ -86,6 +88,9 @@ pub struct Metrics {
     prefix_match_chars: Histogram,
     prefix_match_tokens: Histogram,
     first_token_duration: Histogram,
+    gateway_ttft_duration: Histogram,
+    tpot_duration: Histogram,
+    ingress_wait_duration: Histogram,
     input_tokens: Histogram,
     cached_tokens: Histogram,
     output_tokens: Histogram,
@@ -110,9 +115,22 @@ pub struct Metrics {
     node_labels: RwLock<HashSet<NodeLabels>>,
     attempt_labels: RwLock<HashSet<AttemptLabels>>,
     retry_labels: RwLock<HashSet<AttemptLabels>>,
+    scope_labels: RwLock<HashSet<ScopeLabels>>,
 }
 
-fn sync_counter(counter: &Counter, target: u64) {
+fn sync_counter(family: &Family<ScopeLabels, Counter>, labels: &ScopeLabels, target: u64) {
+    let current = family.get_or_create(labels).get();
+    if target > current {
+        family.get_or_create(labels).inc_by(target - current);
+    } else if target < current {
+        family.remove(labels);
+        if target > 0 {
+            family.get_or_create(labels).inc_by(target);
+        }
+    }
+}
+
+fn sync_standalone_counter(counter: &Counter, target: u64) {
     let current = counter.get();
     if target > current {
         counter.inc_by(target - current);
@@ -143,6 +161,8 @@ impl Metrics {
         let node_upstream_running = Family::default();
         let node_upstream_waiting = Family::default();
         let node_kv_cache_usage = Family::<NodeLabels, Gauge<f64, AtomicU64>>::default();
+        let node_prefix_cache_hit_ratio = Family::<NodeLabels, Gauge<f64, AtomicU64>>::default();
+        let node_preemptions_per_minute = Family::<NodeLabels, Gauge<f64, AtomicU64>>::default();
         let node_exact_kv_blocks = Family::default();
         let node_exact_kv_bytes = Family::default();
         let node_exact_kv_ready = Family::default();
@@ -158,6 +178,9 @@ impl Metrics {
         let prefix_match_chars = Histogram::new(exponential_buckets(128.0, 2.0, 14));
         let prefix_match_tokens = Histogram::new(exponential_buckets(16.0, 2.0, 16));
         let first_token_duration = Histogram::new(exponential_buckets(0.005, 2.0, 18));
+        let gateway_ttft_duration = Histogram::new(exponential_buckets(0.005, 2.0, 18));
+        let tpot_duration = Histogram::new(exponential_buckets(0.001, 2.0, 14));
+        let ingress_wait_duration = Histogram::new(exponential_buckets(0.001, 2.0, 16));
         let input_tokens = Histogram::new(exponential_buckets(16.0, 2.0, 16));
         let cached_tokens = Histogram::new(exponential_buckets(16.0, 2.0, 16));
         let output_tokens = Histogram::new(exponential_buckets(1.0, 2.0, 18));
@@ -243,18 +266,28 @@ impl Metrics {
         );
         registry.register(
             "node_upstream_running",
-            "Latest fresh vLLM running-request gauge by node.",
+            "Latest fresh upstream engine (vLLM or Orinfer) running-request gauge by node.",
             node_upstream_running.clone(),
         );
         registry.register(
             "node_upstream_waiting",
-            "Latest fresh vLLM waiting-request gauge by node.",
+            "Latest fresh upstream engine (vLLM or Orinfer) waiting-request gauge by node.",
             node_upstream_waiting.clone(),
         );
         registry.register(
             "node_kv_cache_usage_ratio",
-            "Latest vLLM KV-cache usage ratio by node.",
+            "Latest fresh upstream engine (vLLM or Orinfer) KV-cache usage ratio by node.",
             node_kv_cache_usage.clone(),
+        );
+        registry.register(
+            "node_prefix_cache_hit_ratio",
+            "Latest fresh upstream engine 1-minute prefix cache hit ratio by node.",
+            node_prefix_cache_hit_ratio.clone(),
+        );
+        registry.register(
+            "node_preemptions_per_minute",
+            "Latest fresh upstream engine preemptions (or admission deferrals) per minute by node.",
+            node_preemptions_per_minute.clone(),
         );
         registry.register(
             "node_exact_kv_blocks",
@@ -340,6 +373,21 @@ impl Metrics {
             "upstream_first_token_duration_seconds",
             "Time from upstream dispatch to the first observed generation event, including reasoning and tool output.",
             first_token_duration.clone(),
+        );
+        registry.register(
+            "gateway_ttft_seconds",
+            "Time from gateway receipt to the first observed generation event (streaming requests).",
+            gateway_ttft_duration.clone(),
+        );
+        registry.register(
+            "tpot_seconds",
+            "Time per output token (provider mean ITL or estimated single-generation token interval).",
+            tpot_duration.clone(),
+        );
+        registry.register(
+            "ingress_wait_seconds",
+            "Time spent waiting for ingress admission capacity.",
+            ingress_wait_duration.clone(),
         );
         registry.register(
             "inference_input_tokens",
@@ -465,6 +513,8 @@ impl Metrics {
             node_upstream_running,
             node_upstream_waiting,
             node_kv_cache_usage,
+            node_prefix_cache_hit_ratio,
+            node_preemptions_per_minute,
             node_exact_kv_blocks,
             node_exact_kv_bytes,
             node_exact_kv_ready,
@@ -480,6 +530,9 @@ impl Metrics {
             prefix_match_chars,
             prefix_match_tokens,
             first_token_duration,
+            gateway_ttft_duration,
+            tpot_duration,
+            ingress_wait_duration,
             input_tokens,
             cached_tokens,
             output_tokens,
@@ -504,6 +557,7 @@ impl Metrics {
             node_labels: RwLock::new(HashSet::new()),
             attempt_labels: RwLock::new(HashSet::new()),
             retry_labels: RwLock::new(HashSet::new()),
+            scope_labels: RwLock::new(HashSet::new()),
         })
     }
 
@@ -585,6 +639,20 @@ impl Metrics {
         self.first_token_duration.observe(elapsed.as_secs_f64());
     }
 
+    pub(crate) fn observe_gateway_ttft(&self, elapsed: std::time::Duration) {
+        self.gateway_ttft_duration.observe(elapsed.as_secs_f64());
+    }
+
+    pub(crate) fn observe_tpot(&self, seconds: f64) {
+        if seconds.is_finite() && seconds > 0.0 {
+            self.tpot_duration.observe(seconds);
+        }
+    }
+
+    pub(crate) fn observe_ingress_wait(&self, elapsed: std::time::Duration) {
+        self.ingress_wait_duration.observe(elapsed.as_secs_f64());
+    }
+
     pub(crate) fn observe_usage(&self, usage: crate::inference_stats::Usage) {
         if let Some(tokens) = usage.input_tokens {
             self.input_tokens.observe(tokens as f64);
@@ -617,6 +685,26 @@ impl Metrics {
         self.public_connections.get()
     }
 
+    fn remove_node_telemetry_series(&self, labels: &NodeLabels) {
+        self.node_upstream_running.remove(labels);
+        self.node_upstream_waiting.remove(labels);
+        self.node_kv_cache_usage.remove(labels);
+        self.node_prefix_cache_hit_ratio.remove(labels);
+        self.node_preemptions_per_minute.remove(labels);
+    }
+
+    fn remove_scope_series(&self, labels: &ScopeLabels) {
+        self.gateway_started.remove(labels);
+        self.gateway_success.remove(labels);
+        self.gateway_failed.remove(labels);
+        self.gateway_cancelled.remove(labels);
+        self.gateway_unknown.remove(labels);
+        self.gateway_retries.remove(labels);
+        self.gateway_input_tokens.remove(labels);
+        self.gateway_output_tokens.remove(labels);
+        self.gateway_cached_tokens.remove(labels);
+    }
+
     fn remove_node_series(&self, labels: &NodeLabels) {
         self.stream_cancellations.remove(labels);
         self.stream_errors.remove(labels);
@@ -628,9 +716,7 @@ impl Metrics {
         self.node_circuit_state.remove(labels);
         self.node_provider_ready.remove(labels);
         self.node_provider_state.remove(labels);
-        self.node_upstream_running.remove(labels);
-        self.node_upstream_waiting.remove(labels);
-        self.node_kv_cache_usage.remove(labels);
+        self.remove_node_telemetry_series(labels);
         self.node_exact_kv_blocks.remove(labels);
         self.node_exact_kv_bytes.remove(labels);
         self.node_exact_kv_ready.remove(labels);
@@ -661,6 +747,59 @@ impl Metrics {
                 true
             }
         });
+        self.scope_labels.write().retain(|labels| {
+            if labels.scope == "node" && labels.name == node {
+                self.remove_scope_series(labels);
+                false
+            } else {
+                true
+            }
+        });
+    }
+
+    fn sync_node_telemetry(
+        &self,
+        labels: &NodeLabels,
+        snapshot: &crate::node::NodeSnapshot,
+        telemetry_fresh: bool,
+    ) {
+        if !telemetry_fresh {
+            self.remove_node_telemetry_series(labels);
+            return;
+        }
+        if let Some(running) = snapshot.upstream_running {
+            self.node_upstream_running
+                .get_or_create(labels)
+                .set(to_i64(running));
+        } else {
+            self.node_upstream_running.remove(labels);
+        }
+        if let Some(waiting) = snapshot.upstream_waiting {
+            self.node_upstream_waiting
+                .get_or_create(labels)
+                .set(to_i64(waiting));
+        } else {
+            self.node_upstream_waiting.remove(labels);
+        }
+        if let Some(kv) = snapshot.kv_cache_usage {
+            self.node_kv_cache_usage.get_or_create(labels).set(kv);
+        } else {
+            self.node_kv_cache_usage.remove(labels);
+        }
+        if let Some(hit) = snapshot.engine.cache_hit_ratio {
+            self.node_prefix_cache_hit_ratio
+                .get_or_create(labels)
+                .set(hit);
+        } else {
+            self.node_prefix_cache_hit_ratio.remove(labels);
+        }
+        if let Some(preemptions) = snapshot.engine.preemptions_per_minute {
+            self.node_preemptions_per_minute
+                .get_or_create(labels)
+                .set(preemptions);
+        } else {
+            self.node_preemptions_per_minute.remove(labels);
+        }
     }
 
     fn sync_nodes(&self, scheduler: &Scheduler) {
@@ -715,15 +854,9 @@ impl Metrics {
             self.node_provider_state
                 .get_or_create(&labels)
                 .set(provider_state);
-            self.node_upstream_running
-                .get_or_create(&labels)
-                .set(to_i64(snapshot.upstream_running.unwrap_or_default()));
-            self.node_upstream_waiting
-                .get_or_create(&labels)
-                .set(to_i64(snapshot.upstream_waiting.unwrap_or_default()));
-            self.node_kv_cache_usage
-                .get_or_create(&labels)
-                .set(snapshot.kv_cache_usage.unwrap_or_default());
+            let telemetry_fresh =
+                node.provider().kind.has_telemetry() && node.fresh_vllm_waiting().is_some();
+            self.sync_node_telemetry(&labels, &snapshot, telemetry_fresh);
             let cache = scheduler.exact_cache_directory().snapshot(node.id());
             self.node_exact_kv_blocks
                 .get_or_create(&labels)
@@ -750,11 +883,17 @@ impl Metrics {
     ) -> Result<String> {
         self.sync_nodes(scheduler);
         if let Some(telemetry) = telemetry {
-            telemetry.for_each_scope(|scope, name, counts| {
+            telemetry.for_each_scope(|scope, name, counts, retired| {
                 let labels = ScopeLabels {
                     scope: scope.to_owned(),
                     name: name.to_owned(),
                 };
+                if retired {
+                    self.scope_labels.write().remove(&labels);
+                    self.remove_scope_series(&labels);
+                    return;
+                }
+                Self::record_label(&self.scope_labels, &labels);
                 for (family, value) in [
                     (&self.gateway_started, counts.started),
                     (&self.gateway_success, counts.success),
@@ -766,7 +905,7 @@ impl Metrics {
                     (&self.gateway_output_tokens, counts.output_tokens),
                     (&self.gateway_cached_tokens, counts.cached_tokens),
                 ] {
-                    sync_counter(&family.get_or_create(&labels), value);
+                    sync_counter(family, &labels, value);
                 }
             });
         }
@@ -777,10 +916,10 @@ impl Metrics {
             self.session_log_queued.set(to_i64(status.queued));
             self.session_log_content_bytes
                 .set(to_i64(status.content_bytes));
-            sync_counter(&self.session_log_dropped, status.dropped);
-            sync_counter(&self.session_log_truncated, status.truncated);
-            sync_counter(&self.session_log_write_errors, status.write_errors);
-            sync_counter(&self.session_log_committed, status.committed);
+            sync_standalone_counter(&self.session_log_dropped, status.dropped);
+            sync_standalone_counter(&self.session_log_truncated, status.truncated);
+            sync_standalone_counter(&self.session_log_write_errors, status.write_errors);
+            sync_standalone_counter(&self.session_log_committed, status.committed);
             self.session_log_last_commit_timestamp_ms
                 .set(status.last_commit_at_ms.try_into().unwrap_or(i64::MAX));
         }
@@ -830,23 +969,48 @@ mod tests {
     use super::*;
 
     #[test]
-    fn encodes_provider_and_exact_cache_metrics() {
-        let node = Node::from_config(&NodeConfig {
-            id: "node".to_owned(),
-            base_url: "http://node.invalid/v1".to_owned(),
+    fn encodes_provider_and_exact_cache_metrics_without_fabricated_zeros() {
+        let openai_node = Node::from_config(&NodeConfig {
+            id: "openai-node".to_owned(),
+            base_url: "http://openai.invalid/v1".to_owned(),
             models: HashMap::from([("model".to_owned(), "model".to_owned())]),
             ..NodeConfig::default()
         })
         .unwrap();
-        let scheduler = Scheduler::new(vec![node], RoutingConfig::default());
+        let mut vllm_config = NodeConfig {
+            id: "vllm-node".to_owned(),
+            base_url: "http://vllm.invalid/v1".to_owned(),
+            models: HashMap::from([("model".to_owned(), "model".to_owned())]),
+            ..NodeConfig::default()
+        };
+        vllm_config.provider.kind = crate::config::ProviderKind::Vllm;
+        let vllm_node = Node::from_config(&vllm_config).unwrap();
+        vllm_node.record_vllm_ready("0.25.0".to_owned());
+        vllm_node.record_vllm_metrics(crate::node::VllmMetricsSnapshot {
+            running: 3,
+            waiting: 1,
+            kv_cache_usage: Some(0.65),
+            counter_series: Vec::new(),
+        });
+
+        let scheduler = Scheduler::new(vec![openai_node, vllm_node], RoutingConfig::default());
         let metrics = Metrics::new();
         metrics.tokenization("prefix_gate", std::time::Duration::from_millis(2));
+        metrics.observe_gateway_ttft(std::time::Duration::from_millis(120));
+        metrics.observe_tpot(0.025);
+        metrics.observe_ingress_wait(std::time::Duration::from_millis(4));
         metrics.response_buffer_bytes(1_024);
         metrics.response_buffer_waiters(2);
         let output = metrics.encode(&scheduler, None, None).unwrap();
         assert!(output.contains("estuary_node_provider_ready"));
         assert!(output.contains("estuary_node_exact_kv_blocks"));
-        assert!(output.contains("estuary_node_kv_cache_usage_ratio"));
+        assert!(output.contains("estuary_node_kv_cache_usage_ratio{node=\"vllm-node\"} 0.65"));
+        assert!(output.contains("estuary_node_upstream_running{node=\"vllm-node\"} 3"));
+        assert!(!output.contains("estuary_node_kv_cache_usage_ratio{node=\"openai-node\"}"));
+        assert!(!output.contains("estuary_node_upstream_running{node=\"openai-node\"}"));
+        assert!(output.contains("estuary_gateway_ttft_seconds_count 1"));
+        assert!(output.contains("estuary_tpot_seconds_count 1"));
+        assert!(output.contains("estuary_ingress_wait_seconds_count 1"));
         assert!(output.contains("estuary_tokenization_outcomes_total{outcome=\"prefix_gate\"} 1"));
         assert!(output.contains("estuary_tokenization_duration_seconds_count 1"));
         assert!(output.contains("estuary_response_buffer_bytes 1024"));
